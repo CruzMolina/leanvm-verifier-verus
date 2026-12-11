@@ -51,6 +51,7 @@ Expected output: `verification results:: 1163 verified, 0 errors`.
 ### 2. Compile & Run the Reference Vector Test Suite
 
 ```bash
+mkdir -p target/verus
 verus --compile -O --crate-type=lib --crate-name leanvm_verifier_verus \
   --triggers-mode silent --out-dir target/verus src/lib.rs
 rustc --edition=2024 -O -L target/verus -L "$VERUS_DIR" \
