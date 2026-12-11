@@ -1,6 +1,6 @@
 # `leanvm-verifier-verus`
 
-Independent formal verification of [`leanEthereum/leanVM`](https://github.com/leanEthereum/leanVM)'s Rust verifier (`crates/verifier`, pinned to commit `c2212e53be`) in [Verus](https://github.com/verus-lang/verus) (Z3/SMT backend, zero Lean 4 kernel overlap).
+Independent Verus (Z3/SMT) verification of [`leanEthereum/leanVM`](https://github.com/leanEthereum/leanVM)'s Rust verifier (`crates/verifier`, pinned to commit `c2212e53be`) with zero Lean 4 kernel overlap (**Part 1: executable implementation safety, 100% termination, and universal primitive/algebraic proofs**; end-to-end IOP/VM soundness is Part 2).
 
 ## Summary of Results
 
