@@ -1,0 +1,74 @@
+name: Verus Verification & Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  VERUS_VERSION: "0.2026.12.06.d8ac11a"
+  VERUS_TOOLCHAIN: "1.100.1-x86_64-unknown-linux-gnu"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Audit proof escapes and termination
+        run: |
+          if grep -rnE 'admit\(|assume\(|external_body|external_fn_specification|external_type_specification|assume_specification|axiom fn|uninterpreted|arbitrary\(|verifier::skip|exec_allows_no_decreases_clause|unsafe|panic!|unreachable!' src/ | grep -v 'forbid(unsafe_code)' | grep -v '//! '; then
+            echo "Found forbidden proof escape or termination escape!"
+            exit 1
+          fi
+          echo "CLEAN: zero proof escapes, 100% termination checked"
+
+      - name: Install Rust toolchain required by Verus
+        run: |
+          rustup toolchain install "${VERUS_TOOLCHAIN}" --profile minimal
+          rustup default "${VERUS_TOOLCHAIN}"
+
+      - name: Cache Verus release binary
+        id: cache-verus
+        uses: actions/cache@v4
+        with:
+          path: ~/.verus
+          key: verus-${{ env.VERUS_VERSION }}-x86-linux
+
+      - name: Download Verus release
+        if: steps.cache-verus.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.verus
+          curl -fsSL "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip" \
+            -o /tmp/verus.zip
+          unzip -q /tmp/verus.zip -d ~/.verus
+          rm -f /tmp/verus.zip
+          chmod +x ~/.verus/verus-x86-linux/verus ~/.verus/verus-x86-linux/rust_verify ~/.verus/verus-x86-linux/z3
+
+      - name: Run full Verus formal verification and optimized build
+        run: |
+          VERUS_DIR="$HOME/.verus/verus-x86-linux"
+          export PATH="$VERUS_DIR:$PATH"
+          verus --version
+          mkdir -p target/verus
+          verus --compile -O --crate-type=lib --crate-name leanvm_verifier_verus \
+            --triggers-mode silent --out-dir target/verus src/lib.rs
+
+      - name: Build and run reference vector test suite
+        run: |
+          VERUS_DIR="$HOME/.verus/verus-x86-linux"
+          rustc --edition=2024 -O -L target/verus -L "$VERUS_DIR" \
+            --extern leanvm_verifier_verus=target/verus/libleanvm_verifier_verus.rlib \
+            tests/reference_vectors.rs -o target/verus/reference_vectors
+          ./target/verus/reference_vectors
+
+      - name: Build CLI differential verifier runner
+        run: |
+          VERUS_DIR="$HOME/.verus/verus-x86-linux"
+          rustc --edition=2024 -O -L target/verus -L "$VERUS_DIR" \
+            --extern leanvm_verifier_verus=target/verus/libleanvm_verifier_verus.rlib \
+            tests/leanvm_verus_verify.rs -o target/verus/leanvm-verus-verify
+          out=$(./target/verus/leanvm-verus-verify 2>&1 || true)
+          echo "$out" | grep -q "usage: leanvm-verus-verify"
+          printf '' | ./target/verus/leanvm-verus-verify --batch

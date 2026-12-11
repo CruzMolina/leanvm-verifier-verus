@@ -1,0 +1,17 @@
+# Note: Build and verify directly with `verus` (which supplies `vstd`, `builtin`,
+# and `builtin_macros` from the installed Verus toolchain):
+#
+#   verus --crate-type=lib --triggers-mode silent src/lib.rs
+#   verus --compile -O --crate-type=lib --crate-name leanvm_verifier_verus \
+#     --triggers-mode silent --out-dir target/verus src/lib.rs
+
+[package]
+name = "leanvm-verifier-verus"
+version = "0.1.0"
+edition = "2024"
+description = "Independent formal verification of leanEthereum/leanVM's Rust verifier (crates/verifier) in Verus (Z3/SMT)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "leanvm_verifier_verus"
+path = "src/lib.rs"
