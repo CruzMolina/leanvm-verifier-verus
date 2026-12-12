@@ -1654,23 +1654,21 @@ pub fn stack_offsets(sizes: &[usize]) -> (out: (Vec<u64>, usize))
     (offsets, stack_log)
 }
 
-/// Same as `stack_offsets`, also returning the exact placed word count `total <= 2^stack_log`.
-pub fn stack_offsets_with_total(sizes: &[usize]) -> (out: (Vec<u64>, usize, u64))
+#[verifier::opaque]
+pub open spec fn is_sorted_stack_order(sizes: Seq<usize>, order: Seq<usize>) -> bool {
+    order.len() == sizes.len() &&
+    (forall|p: int| 0 <= p < sizes.len() ==> (order[p] as int) < sizes.len()) &&
+    (forall|p: int, q: int| 0 <= p < q < sizes.len() ==> order[p] != order[q]) &&
+    (forall|p: int, q: int| 0 <= p < q < sizes.len() ==>
+        sizes[order[p] as int] > sizes[order[q] as int] ||
+        (sizes[order[p] as int] == sizes[order[q] as int] && order[p] < order[q]))
+}
+
+fn sort_stack_order(sizes: &[usize]) -> (order: Vec<usize>)
     requires
         sizes.len() <= 1024,
-        forall|i: int| 0 <= i < sizes.len() ==> sizes@[i] <= 50,
     ensures
-        out.0.len() == sizes.len(),
-        out.1 <= 60,
-        (sizes.len() <= 256 && forall|i: int| 0 <= i < sizes.len() ==> sizes@[i] <= 36) ==> out.1 <= 44,
-        (out.2 as nat) <= pow2(out.1 as nat),
-        forall|i: int| 0 <= i < sizes.len() ==>
-            sizes@[i] <= out.1 &&
-            (out.0@[i] as nat) % pow2(sizes@[i] as nat) == 0 &&
-            (out.0@[i] as nat) + pow2(sizes@[i] as nat) <= pow2(out.1 as nat),
-        forall|i: int, j: int| 0 <= i < sizes.len() && 0 <= j < sizes.len() && i != j ==>
-            ((out.0@[i] as nat) + pow2(sizes@[i] as nat) <= (out.0@[j] as nat) ||
-             (out.0@[j] as nat) + pow2(sizes@[j] as nat) <= (out.0@[i] as nat)),
+        is_sorted_stack_order(sizes@, order@),
 {
     let n = sizes.len();
     let mut order: Vec<usize> = Vec::new();
@@ -1685,7 +1683,6 @@ pub fn stack_offsets_with_total(sizes: &[usize]) -> (out: (Vec<u64>, usize, u64)
         order.push(k);
         k = k + 1;
     }
-    // Insertion sort by `(Reverse(sizes[idx]), idx)`: preserves bijection on `0..n` and descending size order.
     let mut i: usize = 1;
     while i < n
         invariant
@@ -1696,7 +1693,9 @@ pub fn stack_offsets_with_total(sizes: &[usize]) -> (out: (Vec<u64>, usize, u64)
             n > 0 ==> 1 <= i <= n,
             forall|p: int| 0 <= p < n ==> (order@[p] as int) < n,
             forall|p: int, q: int| 0 <= p < q < n ==> order@[p] != order@[q],
-            forall|p: int, q: int| 0 <= p < q < i ==> sizes@[order@[p] as int] >= sizes@[order@[q] as int],
+            forall|p: int, q: int| 0 <= p < q < i ==>
+                sizes@[order@[p] as int] > sizes@[order@[q] as int] ||
+                (sizes@[order@[p] as int] == sizes@[order@[q] as int] && order@[p] < order@[q]),
         decreases if i < n { n - i } else { 0 },
     {
         let key = order[i];
@@ -1710,8 +1709,11 @@ pub fn stack_offsets_with_total(sizes: &[usize]) -> (out: (Vec<u64>, usize, u64)
                 forall|p: int| 0 <= p < n ==> (order@[p] as int) < n,
                 forall|p: int, q: int| 0 <= p < q < n ==> order@[p] != order@[q],
                 forall|p: int, q: int| 0 <= p < q <= i && p != j && q != j ==>
-                    sizes@[order@[p] as int] >= sizes@[order@[q] as int],
-                forall|q: int| j < q <= i ==> sizes@[key as int] >= sizes@[order@[q] as int],
+                    sizes@[order@[p] as int] > sizes@[order@[q] as int] ||
+                    (sizes@[order@[p] as int] == sizes@[order@[q] as int] && order@[p] < order@[q]),
+                forall|q: int| j < q <= i ==>
+                    sizes@[key as int] > sizes@[order@[q] as int] ||
+                    (sizes@[key as int] == sizes@[order@[q] as int] && key < order@[q]),
             decreases j,
         {
             let prev = order[j - 1];
@@ -1721,7 +1723,78 @@ pub fn stack_offsets_with_total(sizes: &[usize]) -> (out: (Vec<u64>, usize, u64)
         }
         i = i + 1;
     }
+    proof {
+        reveal(is_sorted_stack_order);
+    }
+    order
+}
 
+#[verifier::opaque]
+pub open spec fn is_canonical_stack_offsets(
+    sizes: Seq<usize>,
+    offsets: Seq<u64>,
+    total: u64,
+    order: Seq<usize>,
+) -> bool {
+    order.len() == sizes.len() &&
+    (forall|p: int| 0 <= p < sizes.len() ==> (order[p] as int) < sizes.len()) &&
+    (forall|p: int, q: int| 0 <= p < q < sizes.len() ==> order[p] != order[q]) &&
+    (forall|p: int, q: int| 0 <= p < q < sizes.len() ==>
+        sizes[order[p] as int] > sizes[order[q] as int] ||
+        (sizes[order[p] as int] == sizes[order[q] as int] && order[p] < order[q])) &&
+    (total as nat) == sum_block_sizes(sizes, order, sizes.len()) &&
+    (forall|p: int| 0 <= p < sizes.len() ==>
+        (offsets[order[p] as int] as nat) == sum_block_sizes(sizes, order, p as nat))
+}
+
+proof fn lemma_mk_canonical_stack_offsets(
+    sizes: Seq<usize>,
+    offsets: Seq<u64>,
+    total: u64,
+    order: Seq<usize>,
+)
+    requires
+        is_sorted_stack_order(sizes, order),
+        (total as nat) == sum_block_sizes(sizes, order, sizes.len()),
+        forall|p: int| 0 <= p < sizes.len() ==>
+            (offsets[order[p] as int] as nat) == sum_block_sizes(sizes, order, p as nat),
+    ensures
+        is_canonical_stack_offsets(sizes, offsets, total, order),
+{
+    reveal(is_sorted_stack_order);
+    reveal(is_canonical_stack_offsets);
+}
+
+#[verifier::opaque]
+pub open spec fn blocks_placed_in_order(
+    sizes: Seq<usize>,
+    order: Seq<usize>,
+    offsets: Seq<u64>,
+    total: u64,
+) -> bool {
+    (forall|p: int| 0 <= p < sizes.len() ==>
+        (offsets[order[p] as int] as nat) == sum_block_sizes(sizes, order, p as nat) &&
+        (offsets[order[p] as int] as nat) % pow2(sizes[order[p] as int] as nat) == 0 &&
+        (offsets[order[p] as int] as nat) + pow2(sizes[order[p] as int] as nat) <= (total as nat)) &&
+    (forall|p: int, q: int| 0 <= p < q < sizes.len() ==>
+        (offsets[order[p] as int] as nat) + pow2(sizes[order[p] as int] as nat) <=
+            (offsets[order[q] as int] as nat))
+}
+
+fn place_blocks_in_order(sizes: &[usize], order: &[usize]) -> (out: (Vec<u64>, u64))
+    requires
+        sizes.len() <= 1024,
+        forall|i: int| 0 <= i < sizes.len() ==> sizes@[i] <= 50,
+        is_sorted_stack_order(sizes@, order@),
+    ensures
+        out.0.len() == sizes.len(),
+        (out.1 as nat) == sum_block_sizes(sizes@, order@, sizes@.len()),
+        (out.1 as nat) <= (sizes.len() as nat) * pow2(50),
+        (forall|i: int| 0 <= i < sizes.len() ==> sizes@[i] <= 36) ==> (out.1 as nat) <= (sizes.len() as nat) * pow2(36),
+        blocks_placed_in_order(sizes@, order@, out.0@, out.1),
+        is_canonical_stack_offsets(sizes@, out.0@, out.1, order@),
+{
+    let n = sizes.len();
     let mut offsets: Vec<u64> = Vec::new();
     let mut z: usize = 0;
     while z < n
@@ -1736,6 +1809,9 @@ pub fn stack_offsets_with_total(sizes: &[usize]) -> (out: (Vec<u64>, usize, u64)
     let mut total: u64 = 0;
     let mut pos: usize = 0;
     proof {
+        assert(order.len() == n && (n > 0 ==> (order@[0] as int) < n)) by {
+            reveal(is_sorted_stack_order);
+        };
         lemma_pow2_u64_shift(50);
         assert((1u64 << 50u64) == 1_125_899_906_842_624u64) by (bit_vector);
         if n > 0 {
@@ -1748,14 +1824,16 @@ pub fn stack_offsets_with_total(sizes: &[usize]) -> (out: (Vec<u64>, usize, u64)
             n == sizes.len(),
             order.len() == n,
             offsets.len() == n,
+            is_sorted_stack_order(sizes@, order@),
             pow2(50) == 1_125_899_906_842_624nat,
-            forall|p: int| 0 <= p < n ==> (order@[p] as int) < n && sizes@[p] <= 50,
-            forall|p: int, q: int| 0 <= p < q < n ==> order@[p] != order@[q],
-            forall|p: int, q: int| 0 <= p < q < n ==> sizes@[order@[p] as int] >= sizes@[order@[q] as int],
+            forall|p: int| 0 <= p < n ==> sizes@[p] <= 50,
+            pos < n ==> (order@[pos as int] as int) < n,
+            (total as nat) == sum_block_sizes(sizes@, order@, pos as nat),
             (total as nat) <= (pos as nat) * pow2(50),
             (forall|i: int| 0 <= i < sizes.len() ==> sizes@[i] <= 36) ==> (total as nat) <= (pos as nat) * pow2(36),
             pos < n ==> (total as nat) % pow2(sizes@[order@[pos as int] as int] as nat) == 0,
             forall|p: int| 0 <= p < pos ==>
+                (offsets@[order@[p] as int] as nat) == sum_block_sizes(sizes@, order@, p as nat) &&
                 (offsets@[order@[p] as int] as nat) % pow2(sizes@[order@[p] as int] as nat) == 0 &&
                 (offsets@[order@[p] as int] as nat) + pow2(sizes@[order@[p] as int] as nat) <= (total as nat),
             forall|p: int, q: int| 0 <= p < q < pos ==>
@@ -1783,10 +1861,13 @@ pub fn stack_offsets_with_total(sizes: &[usize]) -> (out: (Vec<u64>, usize, u64)
         offsets.set(idx, total);
         let new_total = total + block_len;
         proof {
+            assert((new_total as nat) == sum_block_sizes(sizes@, order@, (pos + 1) as nat));
             assert forall|p: int| 0 <= p < pos implies offsets@[order@[p] as int] == old_offsets[order@[p] as int] by {
+                reveal(is_sorted_stack_order);
                 assert(order@[p] != order@[pos as int]);
             };
             assert forall|p: int| 0 <= p < pos + 1 implies
+                (offsets@[order@[p] as int] as nat) == sum_block_sizes(sizes@, order@, p as nat) &&
                 (offsets@[order@[p] as int] as nat) % pow2(sizes@[order@[p] as int] as nat) == 0 &&
                 (offsets@[order@[p] as int] as nat) + pow2(sizes@[order@[p] as int] as nat) <= (new_total as nat)
             by {
@@ -1811,6 +1892,9 @@ pub fn stack_offsets_with_total(sizes: &[usize]) -> (out: (Vec<u64>, usize, u64)
                 }
             };
             if pos + 1 < n {
+                assert((order@[(pos + 1) as int] as int) < n && sizes@[order@[(pos + 1) as int] as int] <= sz) by {
+                    reveal(is_sorted_stack_order);
+                };
                 let next_sz = sizes@[order@[(pos + 1) as int] as int] as nat;
                 lemma_mul_pow2_divisible(total as nat, sz as nat, next_sz);
             }
@@ -1818,37 +1902,94 @@ pub fn stack_offsets_with_total(sizes: &[usize]) -> (out: (Vec<u64>, usize, u64)
         total = new_total;
         pos = pos + 1;
     }
-    let stack_log = log2_ceil(total);
     proof {
-        lemma_stack_log_bounds(
-            total,
-            stack_log,
-            n,
-            forall|i: int| 0 <= i < sizes.len() ==> sizes@[i] <= 36,
-        );
-        // Since `order` is an injection `0..n -> 0..n`, it is surjective (pigeonhole):
-        assert forall|a: int| 0 <= a < n implies
-            sizes@[a] <= stack_log &&
-            (offsets@[a] as nat) % pow2(sizes@[a] as nat) == 0 &&
-            (offsets@[a] as nat) + pow2(sizes@[a] as nat) <= pow2(stack_log as nat)
-        by {
-            lemma_inj_fin_surj(order@, n as nat, a);
-            let p = choose|p: int| 0 <= p < n && order@[p] as int == a;
-            assert((offsets@[order@[p] as int] as nat) % pow2(sizes@[order@[p] as int] as nat) == 0);
-            lemma_pow2_le_exp(sizes@[a] as nat, stack_log as nat);
+        assert(blocks_placed_in_order(sizes@, order@, offsets@, total)) by {
+            reveal(blocks_placed_in_order);
         };
-        assert forall|a: int, b: int| 0 <= a < n && 0 <= b < n && a != b implies
-            ((offsets@[a] as nat) + pow2(sizes@[a] as nat) <= (offsets@[b] as nat) ||
-             (offsets@[b] as nat) + pow2(sizes@[b] as nat) <= (offsets@[a] as nat))
-        by {
-            lemma_inj_fin_surj(order@, n as nat, a);
-            lemma_inj_fin_surj(order@, n as nat, b);
-            let pa = choose|p: int| 0 <= p < n && order@[p] as int == a;
-            let pb = choose|p: int| 0 <= p < n && order@[p] as int == b;
-            assert(pa != pb);
+        assert(is_canonical_stack_offsets(sizes@, offsets@, total, order@)) by {
+            lemma_mk_canonical_stack_offsets(sizes@, offsets@, total, order@);
         };
     }
+    (offsets, total)
+}
+
+/// Same as `stack_offsets`, also returning the exact placed word count `total <= 2^stack_log`.
+pub fn stack_offsets_with_total(sizes: &[usize]) -> (out: (Vec<u64>, usize, u64))
+    requires
+        sizes.len() <= 1024,
+        forall|i: int| 0 <= i < sizes.len() ==> sizes@[i] <= 50,
+    ensures
+        out.0.len() == sizes.len(),
+        out.1 <= 60,
+        (sizes.len() <= 256 && forall|i: int| 0 <= i < sizes.len() ==> sizes@[i] <= 36) ==> out.1 <= 44,
+        (out.2 as nat) <= pow2(out.1 as nat),
+        out.2 <= 1u64 ==> out.1 == 0,
+        out.2 > 1u64 ==> (1 <= out.1 <= 64 && pow2((out.1 - 1) as nat) < (out.2 as nat) && (out.2 as nat) <= pow2(out.1 as nat)),
+        forall|i: int| 0 <= i < sizes.len() ==>
+            sizes@[i] <= out.1 &&
+            (out.0@[i] as nat) % pow2(sizes@[i] as nat) == 0 &&
+            (out.0@[i] as nat) + pow2(sizes@[i] as nat) <= pow2(out.1 as nat),
+        forall|i: int, j: int| 0 <= i < sizes.len() && 0 <= j < sizes.len() && i != j ==>
+            ((out.0@[i] as nat) + pow2(sizes@[i] as nat) <= (out.0@[j] as nat) ||
+             (out.0@[j] as nat) + pow2(sizes@[j] as nat) <= (out.0@[i] as nat)),
+        exists|order: Seq<usize>| is_canonical_stack_offsets(sizes@, out.0@, out.2, order),
+{
+    let n = sizes.len();
+    let order = sort_stack_order(sizes);
+    let (offsets, total) = place_blocks_in_order(sizes, order.as_slice());
+    let stack_log = log2_ceil(total);
+    proof {
+        let cap36 = forall|i: int| 0 <= i < sizes.len() ==> sizes@[i] <= 36;
+        lemma_stack_log_bounds(total, stack_log, n, cap36);
+        lemma_stack_offsets_post(sizes@, order@, offsets@, total, stack_log);
+    }
     (offsets, stack_log, total)
+}
+
+proof fn lemma_stack_offsets_post(
+    sizes: Seq<usize>,
+    order: Seq<usize>,
+    offsets: Seq<u64>,
+    total: u64,
+    stack_log: usize,
+)
+    requires
+        offsets.len() == sizes.len(),
+        (total as nat) <= pow2(stack_log as nat),
+        is_sorted_stack_order(sizes, order),
+        blocks_placed_in_order(sizes, order, offsets, total),
+    ensures
+        forall|a: int| 0 <= a < sizes.len() ==>
+            sizes[a] <= stack_log &&
+            (offsets[a] as nat) % pow2(sizes[a] as nat) == 0 &&
+            (offsets[a] as nat) + pow2(sizes[a] as nat) <= pow2(stack_log as nat),
+        forall|a: int, b: int| 0 <= a < sizes.len() && 0 <= b < sizes.len() && a != b ==>
+            ((offsets[a] as nat) + pow2(sizes[a] as nat) <= (offsets[b] as nat) ||
+             (offsets[b] as nat) + pow2(sizes[b] as nat) <= (offsets[a] as nat)),
+{
+    reveal(is_sorted_stack_order);
+    reveal(blocks_placed_in_order);
+    let n = sizes.len();
+    assert forall|a: int| 0 <= a < n implies
+        sizes[a] <= stack_log &&
+        (offsets[a] as nat) % pow2(sizes[a] as nat) == 0 &&
+        (offsets[a] as nat) + pow2(sizes[a] as nat) <= pow2(stack_log as nat)
+    by {
+        lemma_inj_fin_surj(order, n, a);
+        let p = choose|p: int| 0 <= p < n && order[p] as int == a;
+        assert((offsets[order[p] as int] as nat) % pow2(sizes[order[p] as int] as nat) == 0);
+        lemma_pow2_le_exp(sizes[a] as nat, stack_log as nat);
+    };
+    assert forall|a: int, b: int| 0 <= a < n && 0 <= b < n && a != b implies
+        ((offsets[a] as nat) + pow2(sizes[a] as nat) <= (offsets[b] as nat) ||
+         (offsets[b] as nat) + pow2(sizes[b] as nat) <= (offsets[a] as nat))
+    by {
+        lemma_inj_fin_surj(order, n, a);
+        lemma_inj_fin_surj(order, n, b);
+        let pa = choose|p: int| 0 <= p < n && order[p] as int == a;
+        let pb = choose|p: int| 0 <= p < n && order[p] as int == b;
+        assert(pa != pb);
+    };
 }
 
 proof fn lemma_pow2_le_exp(a: nat, b: nat)

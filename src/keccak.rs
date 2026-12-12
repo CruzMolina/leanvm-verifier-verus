@@ -17,12 +17,20 @@ use crate::hash::{
     keccak_pi_inv_spec, keccak_pi_spec, lemma_keccak_pi_bijection,
 };
 use crate::multilinear::{
-    dot, dot_spec, e_sum_spec, eq_kernel, eq_kernel_spec,
-    lemma_dot_eq_sum, lemma_e_sum_add_pointwise, lemma_e_sum_scale_right,
-    lemma_pow2_mono, lemma_pow2_pos, lemma_pow2_u64_shift,
+    bit_e, bits_e_spec, dot, dot_spec, e_sum_spec, eq_eval_spec, eq_kernel, eq_kernel_spec,
+    lemma_dot_eq_sum, lemma_e_sum_add_pointwise, lemma_e_sum_concat, lemma_e_sum_scale_right,
+    lemma_eq_eval_concat, lemma_pow2_mono, lemma_pow2_pos, lemma_pow2_u64_shift,
     log2_ceil, multilinear_eval, poly_eval, poly_eval_spec,
 };
-use crate::ring_switch::{K_BITS, lemma_e_sum_swap};
+use crate::protocol_spec::{
+    SpecKeccakClaim, SpecKeccakOpenings, SpecKeccakShape, lemma_spec_log2_ceil_unique,
+    lemma_spec_powers_eq, lemma_u64_shr_eq_div_pow2, spec_keccak_along,
+    spec_keccak_instance_weights, spec_keccak_layers, spec_keccak_linear_transpose,
+    spec_keccak_local_ok, spec_keccak_open, spec_keccak_pre_w, spec_keccak_product_ok,
+    spec_keccak_slot_bits, spec_keccak_slot_weight_cell, spec_powers, spec_rmfe_embed,
+    spec_rmfe_project, spec_verify_keccak, spec_verify_keccak_layer,
+};
+use crate::ring_switch::{K_BITS, lemma_e_sum_scale_left, lemma_e_sum_swap};
 use crate::transcript::{Transcript, grinding_bits, sumcheck};
 
 verus! {
@@ -738,6 +746,13 @@ pub struct KeccakShape {
 }
 
 impl KeccakShape {
+    pub open spec fn spec_view(&self) -> SpecKeccakShape {
+        SpecKeccakShape {
+            log_steps: self.log_steps as nat,
+            depth: self.depth as nat,
+        }
+    }
+
     pub open spec fn wf(&self) -> bool {
         self.depth > 0 &&
         self.depth <= ROUNDS &&
@@ -777,12 +792,14 @@ impl KeccakShape {
             self.depth <= ROUNDS,
         ensures
             out as nat == log2_ceil_keccak_slots(*self),
+            out as nat == spec_keccak_slot_bits(self.spec_view()),
             5 <= out <= 10,
             (STATE_LANES * self.segments_spec()) <= pow2(out as nat),
     {
         let total = (STATE_LANES * self.segments()) as u64;
         let bits = log2_ceil(total);
         proof {
+            lemma_spec_log2_ceil_unique(total as nat, bits as nat);
             lemma_pow2_u64_shift(4);
             lemma_pow2_u64_shift(5);
             lemma_pow2_u64_shift(6);
@@ -905,6 +922,31 @@ pub open spec fn pirho_src_spec(dst: nat) -> nat {
     64 * s_lane + s_z
 }
 
+proof fn lemma_div_mod_64(a: nat, b: nat, r: nat)
+    requires
+        a < 25,
+        b < 64,
+        r < 64,
+    ensures
+        (64 * a + b) < 1600,
+        (64 * a + b) / 64 == a,
+        (64 * a + b) % 64 == b,
+        (((b + r) % 64) + 64 - r) % 64 == b,
+        ((((b + 64 - r) % 64) + r) % 64) == b,
+{
+    let au = a as u64;
+    let bu = b as u64;
+    let ru = r as u64;
+    assert(
+        add(mul(64u64, au), bu) < 1600u64 &&
+        add(mul(64u64, au), bu) / 64u64 == au &&
+        add(mul(64u64, au), bu) % 64u64 == bu &&
+        sub(add(add(bu, ru) % 64u64, 64u64), ru) % 64u64 == bu &&
+        add(sub(add(bu, 64u64), ru) % 64u64, ru) % 64u64 == bu
+    ) by (bit_vector)
+        requires au < 25u64, bu < 64u64, ru < 64u64;
+}
+
 pub proof fn lemma_pirho_bijection(j: nat)
     requires
         j < BITS,
@@ -916,21 +958,34 @@ pub proof fn lemma_pirho_bijection(j: nat)
 {
     let lane = j / 64;
     let z = j % 64;
+    assert(lane < 25 && z < 64 && 64 * lane + z == j);
     lemma_keccak_pi_bijection(lane, lane);
     lemma_keccak_rho_props(lane);
     let dl = keccak_pi_spec(lane);
     let r = keccak_rho_spec(lane);
     let dz = (z + r) % 64;
-    assert((64 * dl + dz) / 64 == dl && (64 * dl + dz) % 64 == dz);
-    assert((dz + 64 - r) % 64 == z);
+    lemma_div_mod_64(dl, dz, r);
+    lemma_div_mod_64(dl, z, r);
+    let dst = pirho_dest_spec(j);
+    assert(dst == 64 * dl + dz);
+    assert(dst / 64 == dl && dst % 64 == dz);
+    assert(keccak_pi_inv_spec(dl) == lane);
+    assert(r % 64 == r);
+    assert(pirho_src_spec(dst) == 64 * lane + z);
 
     let sl = keccak_pi_inv_spec(lane);
     lemma_keccak_pi_bijection(sl, lane);
     lemma_keccak_rho_props(sl);
     let rs = keccak_rho_spec(sl);
+    assert(rs % 64 == rs);
     let sz = ((z + 64 - rs) % 64) as nat;
-    assert((64 * sl + sz) / 64 == sl && (64 * sl + sz) % 64 == sz);
-    assert((sz + rs) % 64 == z);
+    lemma_div_mod_64(sl, sz, rs);
+    lemma_div_mod_64(sl, z, rs);
+    let src = pirho_src_spec(j);
+    assert(src == 64 * sl + sz);
+    assert(src / 64 == sl && src % 64 == sz);
+    assert(keccak_pi_spec(sl) == lane);
+    assert(pirho_dest_spec(src) == 64 * lane + z);
 }
 
 /// Column parity `col_sum(v)[x, z] = sum_{y < 5} v[64 * (x + 5*y) + z]` over `E`.
@@ -1444,12 +1499,46 @@ pub proof fn lemma_linear_transpose_adjoint(w: Seq<E>, a: Seq<E>)
     lemma_theta_adjoint(pirho_transpose_spec(w), a);
 }
 
+proof fn lemma_linear_transpose_matches_spec(w: Seq<E>)
+    requires
+        w.len() == BITS,
+    ensures
+        linear_transpose_spec(w) == spec_keccak_linear_transpose(w),
+{
+    reveal(spec_keccak_linear_transpose);
+    let g1 = pirho_transpose_spec(w);
+    let g2 = Seq::new(BITS as nat, |j: int| {
+        let lane = (j / 64) as nat;
+        let z = (j % 64) as nat;
+        let dst = 64 * keccak_pi_spec(lane) + (z + (KECCAK_RHO[lane as int] as nat)) % 64;
+        w[dst as int]
+    });
+    assert forall|j: int| 0 <= j < BITS implies g1[j] == g2[j] by {
+        lemma_keccak_rho_props((j / 64) as nat);
+    };
+    assert(g1 =~= g2);
+    assert forall|j: int| 0 <= j < BITS implies linear_transpose_spec(w)[j] == spec_keccak_linear_transpose(w)[j] by {
+        let x = ((j / 64) % 5) as nat;
+        let z = (j % 64) as nat;
+        let x1 = (x + 1) % 5;
+        let x2 = (x + 4) % 5;
+        let z2 = (z + 1) % 64;
+        assert(Seq::new(5, |y: int| g1[64 * (x1 as int + 5 * y) + z as int])
+            =~= Seq::new(5, |y: int| g2[(64 * (x1 + 5 * (y as nat)) + z) as int]));
+        assert(Seq::new(5, |y: int| g1[64 * (x2 as int + 5 * y) + z2 as int])
+            =~= Seq::new(5, |y: int| g2[(64 * (x2 + 5 * (y as nat)) + z2) as int]));
+    };
+    assert(linear_transpose_spec(w) =~= spec_keccak_linear_transpose(w));
+}
+
 /// The transpose of theta, rho, pi on weight vectors: `<w, L(a)> = <L^T(w), a>`.
+#[verifier::rlimit(20)]
 pub fn linear_transpose(w: &[E]) -> (out: Vec<E>)
     requires
         w.len() == BITS,
     ensures
         out@ == linear_transpose_spec(w@),
+        out@ == spec_keccak_linear_transpose(w@),
         out.len() == BITS,
 {
     let mut g: Vec<E> = Vec::new();
@@ -1560,6 +1649,7 @@ pub fn linear_transpose(w: &[E]) -> (out: Vec<E>)
     }
     proof {
         assert(out@ =~= linear_transpose_spec(w@));
+        lemma_linear_transpose_matches_spec(w@);
     }
     out
 }
@@ -1576,6 +1666,15 @@ struct Claim {
 }
 
 impl Claim {
+    spec fn spec_view(&self) -> SpecKeccakClaim {
+        SpecKeccakClaim {
+            value: self.value,
+            mu: self.mu@,
+            point: self.point@,
+            weights: self.weights@,
+        }
+    }
+
     spec fn wf(&self, shape: KeccakShape, segment_bits: usize) -> bool {
         self.mu.len() == PACK &&
         self.point.len() == shape.log_steps - PACK_BITS + segment_bits &&
@@ -1587,19 +1686,28 @@ impl Claim {
 fn instance_weights(s: E) -> (out: Vec<E>)
     ensures
         out.len() == PACK,
+        out@ == spec_keccak_instance_weights(s),
 {
     let mut pows: Vec<E> = Vec::new();
     pows.push(E::ONE);
+    proof {
+        assert(crate::field::e_pow_spec(s, 0) == e_one());
+    }
     let mut b: usize = 1;
     while b < EMBED_BITS
         invariant
             1 <= b <= EMBED_BITS,
             pows.len() == b,
+            forall|k: int| 0 <= k < b ==> pows@[k] == crate::field::e_pow_spec(s, k as nat),
         decreases EMBED_BITS - b,
     {
         let prev = pows[b - 1];
         pows.push(prev.mul_e(s));
         b = b + 1;
+    }
+    proof {
+        lemma_spec_powers_eq(s, EMBED_BITS as nat);
+        assert(pows@ =~= spec_powers(s, EMBED_BITS as nat));
     }
     let mut out: Vec<E> = Vec::new();
     let mut i: usize = 0;
@@ -1607,27 +1715,655 @@ fn instance_weights(s: E) -> (out: Vec<E>)
         invariant
             0 <= i <= PACK,
             pows.len() == EMBED_BITS,
+            pows@ == spec_powers(s, EMBED_BITS as nat),
             out.len() == i,
+            forall|k: int| 0 <= k < i ==> out@[k] == ({
+                let e = spec_rmfe_embed(k as nat);
+                e_sum_spec(Seq::new(EMBED_BITS as nat, |bit: int|
+                    if ((e as nat) / pow2(bit as nat)) % 2 == 1 { pows@[bit] } else { e_zero() }
+                ))
+            }),
         decreases PACK - i,
     {
         let e = RMFE_EMBED[i];
+        let ghost eu: u64 = e as u64;
+        proof {
+            assert(eu == spec_rmfe_embed(i as nat));
+        }
         let mut acc = E::ZERO;
         let mut bit: usize = 0;
         while bit < EMBED_BITS
             invariant
                 0 <= bit <= EMBED_BITS,
                 pows.len() == EMBED_BITS,
+                pows@ == spec_powers(s, EMBED_BITS as nat),
+                eu == e as u64,
+                eu == spec_rmfe_embed(i as nat),
+                acc == e_sum_spec(Seq::new(bit as nat, |k: int|
+                    if ((eu as nat) / pow2(k as nat)) % 2 == 1 { pows@[k] } else { e_zero() }
+                )),
             decreases EMBED_BITS - bit,
         {
-            if ((e >> (bit as u32)) & 1u32) == 1u32 {
+            let ghost prev_acc = acc;
+            let bit_set = ((e >> (bit as u32)) & 1u32) == 1u32;
+            if bit_set {
                 acc = acc.add_e(pows[bit]);
+            }
+            proof {
+                lemma_u64_shr_eq_div_pow2(eu, bit as nat);
+                let b64 = bit as u64;
+                let b32 = bit as u32;
+                assert((((e >> b32) & 1u32) == 1u32) <==> (((eu >> b64) % 2u64) == 1u64)) by (bit_vector)
+                    requires eu == (e as u64), b32 < 24u32, b64 == (b32 as u64);
+                let s_next = Seq::new((bit + 1) as nat, |k: int|
+                    if ((eu as nat) / pow2(k as nat)) % 2 == 1 { pows@[k] } else { e_zero() }
+                );
+                assert(s_next.drop_last() =~= Seq::new(bit as nat, |k: int|
+                    if ((eu as nat) / pow2(k as nat)) % 2 == 1 { pows@[k] } else { e_zero() }
+                ));
+                if !bit_set {
+                    lemma_e_add_zero(prev_acc);
+                }
             }
             bit = bit + 1;
         }
         out.push(acc);
         i = i + 1;
     }
+    proof {
+        reveal(spec_keccak_instance_weights);
+        assert(out@ =~= spec_keccak_instance_weights(s));
+    }
     out
+}
+
+proof fn lemma_rmfe_project_eq_spec(i: nat)
+    requires
+        i < PACK,
+    ensures
+        RMFE_PROJECT@[i as int] == spec_rmfe_project(i),
+{
+}
+
+proof fn lemma_pow2_small_11()
+    ensures
+        pow2(0) == 1 && pow2(1) == 2 && pow2(2) == 4 && pow2(3) == 8 &&
+        pow2(4) == 16 && pow2(5) == 32 && pow2(6) == 64 && pow2(7) == 128 &&
+        pow2(8) == 256 && pow2(9) == 512 && pow2(10) == 1024 && pow2(11) == 2048,
+{
+    reveal_with_fuel(pow2, 12);
+}
+
+proof fn lemma_bits_e_split_6_5(lane: nat, z: nat)
+    requires
+        lane < 32,
+        z < 64,
+    ensures
+        bits_e_spec(64 * lane + z, LOCAL_BITS as nat) =~= bits_e_spec(z, 6) + bits_e_spec(lane, 5),
+{
+    let idx = 64 * lane + z;
+    let idx_u = idx as u64;
+    let z_u = z as u64;
+    let l_u = lane as u64;
+    let lhs = bits_e_spec(idx, LOCAL_BITS as nat);
+    let rhs = bits_e_spec(z, 6) + bits_e_spec(lane, 5);
+    assert forall|k: int| 0 <= k < 11 implies lhs[k] == rhs[k] by {
+        let ku = k as u64;
+        lemma_u64_shr_eq_div_pow2(idx_u, k as nat);
+        if k < 6 {
+            lemma_u64_shr_eq_div_pow2(z_u, k as nat);
+            assert(((idx_u >> ku) % 2u64) == ((z_u >> ku) % 2u64)) by (bit_vector)
+                requires l_u < 32u64, z_u < 64u64, idx_u == add(mul(64u64, l_u), z_u), ku < 6u64;
+        } else {
+            let k2u = (k - 6) as u64;
+            lemma_u64_shr_eq_div_pow2(l_u, (k - 6) as nat);
+            assert(((idx_u >> ku) % 2u64) == ((l_u >> k2u) % 2u64)) by (bit_vector)
+                requires l_u < 32u64, z_u < 64u64, idx_u == add(mul(64u64, l_u), z_u), 6u64 <= ku, ku < 11u64, k2u == sub(ku, 6u64);
+        }
+    };
+}
+
+proof fn lemma_eq_kernel_split_6_5(local: Seq<E>, lane: nat, z: nat)
+    requires
+        local.len() == LOCAL_BITS,
+        lane < 32,
+        z < 64,
+    ensures
+        eq_kernel_spec(local)[(64 * lane + z) as int] ==
+            e_mul_spec(
+                eq_kernel_spec(local.subrange(0, 6))[z as int],
+                eq_kernel_spec(local.subrange(6, 11))[lane as int],
+            ),
+{
+    lemma_pow2_small_11();
+    let lo = local.subrange(0, 6);
+    let hi = local.subrange(6, 11);
+    assert(lo + hi =~= local);
+    lemma_bits_e_split_6_5(lane, z);
+    lemma_eq_eval_concat(bits_e_spec(z, 6), bits_e_spec(lane, 5), lo, hi);
+}
+
+proof fn lemma_e_sum_zero_seq(xs: Seq<E>)
+    requires
+        forall|i: int| 0 <= i < xs.len() ==> xs[i] == e_zero(),
+    ensures
+        e_sum_spec(xs) == e_zero(),
+    decreases xs.len(),
+{
+    if xs.len() > 0 {
+        lemma_e_sum_zero_seq(xs.drop_last());
+        lemma_e_add_zero(e_zero());
+    }
+}
+
+fn check_keccak_product(
+    shape: KeccakShape,
+    segment_bits: usize,
+    step: usize,
+    claim: &Claim,
+    product: &[E],
+) -> (res: Result<(), VerifierError>)
+    requires
+        shape.wf(),
+        step < shape.depth,
+        segment_bits <= 5,
+        shape.segments_spec() <= pow2(segment_bits as nat),
+        claim.wf(shape, segment_bits),
+        product.len() == PRODUCT_BITS,
+    ensures
+        res is Ok <==> spec_keccak_product_ok(shape.spec_view(), step as nat, claim.spec_view(), product@),
+{
+    proof { reveal(spec_keccak_product_ok); }
+    let pb = shape.pack_bits();
+    let segs = shape.segments();
+    let mut projected = E::ZERO;
+    let mut c: usize = 0;
+    while c < PRODUCT_BITS
+        invariant
+            0 <= c <= PRODUCT_BITS,
+            product.len() == PRODUCT_BITS,
+            claim.mu.len() == PACK,
+            projected == e_sum_spec(Seq::new(c as nat, |cc: int| {
+                let coeff = e_sum_spec(Seq::new(16, |i: int|
+                    if ((spec_rmfe_project(i as nat) as nat) / pow2(cc as nat)) % 2 == 1 {
+                        claim.mu@[i]
+                    } else {
+                        e_zero()
+                    }
+                ));
+                e_mul_spec(coeff, product@[cc])
+            })),
+        decreases PRODUCT_BITS - c,
+    {
+        let mut functional = E::ZERO;
+        let mut i: usize = 0;
+        while i < PACK
+            invariant
+                0 <= i <= PACK,
+                claim.mu.len() == PACK,
+                c < PRODUCT_BITS,
+                functional == e_sum_spec(Seq::new(i as nat, |ii: int|
+                    if ((spec_rmfe_project(ii as nat) as nat) / pow2(c as nat)) % 2 == 1 {
+                        claim.mu@[ii]
+                    } else {
+                        e_zero()
+                    }
+                )),
+            decreases PACK - i,
+        {
+            let prev_f = functional;
+            let mask = RMFE_PROJECT[i];
+            let bit_set = ((mask >> (c as u64)) & 1u64) == 1u64;
+            if bit_set {
+                functional = functional.add_e(claim.mu[i]);
+            }
+            proof {
+                lemma_rmfe_project_eq_spec(i as nat);
+                lemma_u64_shr_eq_div_pow2(mask, c as nat);
+                let c64 = c as u64;
+                assert((((mask >> c64) & 1u64) == 1u64) <==> (((mask >> c64) % 2u64) == 1u64)) by (bit_vector)
+                    requires c64 < 47u64;
+                let s_next = Seq::new((i + 1) as nat, |ii: int|
+                    if ((spec_rmfe_project(ii as nat) as nat) / pow2(c as nat)) % 2 == 1 {
+                        claim.mu@[ii]
+                    } else {
+                        e_zero()
+                    }
+                );
+                assert(s_next.drop_last() =~= Seq::new(i as nat, |ii: int|
+                    if ((spec_rmfe_project(ii as nat) as nat) / pow2(c as nat)) % 2 == 1 {
+                        claim.mu@[ii]
+                    } else {
+                        e_zero()
+                    }
+                ));
+                if !bit_set {
+                    lemma_e_add_zero(prev_f);
+                }
+            }
+            i = i + 1;
+        }
+        projected = projected.add_e(functional.mul_e(product[c]));
+        proof {
+            let p_next = Seq::new((c + 1) as nat, |cc: int| {
+                let coeff = e_sum_spec(Seq::new(16, |ii: int|
+                    if ((spec_rmfe_project(ii as nat) as nat) / pow2(cc as nat)) % 2 == 1 {
+                        claim.mu@[ii]
+                    } else {
+                        e_zero()
+                    }
+                ));
+                e_mul_spec(coeff, product@[cc])
+            });
+            assert(p_next.drop_last() =~= Seq::new(c as nat, |cc: int| {
+                let coeff = e_sum_spec(Seq::new(16, |ii: int|
+                    if ((spec_rmfe_project(ii as nat) as nat) / pow2(cc as nat)) % 2 == 1 {
+                        claim.mu@[ii]
+                    } else {
+                        e_zero()
+                    }
+                ));
+                e_mul_spec(coeff, product@[cc])
+            }));
+        }
+        c = c + 1;
+    }
+    // iota flips known positions of lane 0 in every instance.
+    let mut seg_pt: Vec<E> = Vec::new();
+    let mut si: usize = pb;
+    while si < claim.point.len()
+        invariant
+            pb <= si <= claim.point.len(),
+            claim.point.len() == pb + segment_bits,
+            seg_pt.len() == si - pb,
+            seg_pt@ =~= claim.point@.subrange(pb as int, si as int),
+        decreases claim.point.len() - si,
+    {
+        seg_pt.push(claim.point[si]);
+        si = si + 1;
+    }
+    let segments = eq_kernel(seg_pt.as_slice());
+    let mut iota = E::ZERO;
+    let mut seg: usize = 0;
+    while seg < segs
+        invariant
+            0 <= seg <= segs,
+            segs == shape.segments_spec(),
+            shape.wf(),
+            step < shape.depth,
+            seg_pt@ =~= claim.point@.subrange(pb as int, claim.point@.len() as int),
+            segments@ == eq_kernel_spec(seg_pt@),
+            segments.len() as nat == pow2(segment_bits as nat),
+            segs <= segments.len(),
+            claim.weights.len() == BITS,
+            iota == e_sum_spec(Seq::new(seg as nat, |sg: int| {
+                let rc = KECCAK_RC[(shape.depth * ((sg as nat) + 1) - step - 1) as int];
+                let bit_sum = e_sum_spec(Seq::new(64, |z: int|
+                    if ((rc as nat) / pow2(z as nat)) % 2 == 1 { claim.weights@[z] } else { e_zero() }
+                ));
+                e_mul_spec(segments@[sg], bit_sum)
+            })),
+        decreases segs - seg,
+    {
+        proof {
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod(ROUNDS as int, shape.depth as int);
+            assert(segs * shape.depth == ROUNDS) by (nonlinear_arith)
+                requires ROUNDS == shape.depth * segs + ROUNDS % shape.depth, ROUNDS % shape.depth == 0;
+            assert(shape.depth * (seg + 1) <= ROUNDS) by (nonlinear_arith)
+                requires seg < segs, segs * shape.depth == ROUNDS, shape.depth > 0;
+            assert(shape.depth * (seg + 1) >= shape.depth) by (nonlinear_arith)
+                requires shape.depth > 0;
+        }
+        let rc_idx = shape.depth * (seg + 1) - step - 1;
+        let constant = KECCAK_RC[rc_idx];
+        let mut lane0_sum = E::ZERO;
+        let mut z: usize = 0;
+        while z < 64
+            invariant
+                0 <= z <= 64,
+                claim.weights.len() == BITS,
+                lane0_sum == e_sum_spec(Seq::new(z as nat, |zz: int|
+                    if ((constant as nat) / pow2(zz as nat)) % 2 == 1 { claim.weights@[zz] } else { e_zero() }
+                )),
+            decreases 64 - z,
+        {
+            let prev_l = lane0_sum;
+            let bit_set = ((constant >> (z as u64)) & 1u64) == 1u64;
+            if bit_set {
+                lane0_sum = lane0_sum.add_e(claim.weights[z]);
+            }
+            proof {
+                lemma_u64_shr_eq_div_pow2(constant, z as nat);
+                let z64 = z as u64;
+                assert((((constant >> z64) & 1u64) == 1u64) <==> (((constant >> z64) % 2u64) == 1u64)) by (bit_vector)
+                    requires z64 < 64u64;
+                let s_next = Seq::new((z + 1) as nat, |zz: int|
+                    if ((constant as nat) / pow2(zz as nat)) % 2 == 1 { claim.weights@[zz] } else { e_zero() }
+                );
+                assert(s_next.drop_last() =~= Seq::new(z as nat, |zz: int|
+                    if ((constant as nat) / pow2(zz as nat)) % 2 == 1 { claim.weights@[zz] } else { e_zero() }
+                ));
+                if !bit_set {
+                    lemma_e_add_zero(prev_l);
+                }
+            }
+            z = z + 1;
+        }
+        iota = iota.add_e(segments[seg].mul_e(lane0_sum));
+        proof {
+            let i_next = Seq::new((seg + 1) as nat, |sg: int| {
+                let rc = KECCAK_RC[(shape.depth * ((sg as nat) + 1) - step - 1) as int];
+                let bit_sum = e_sum_spec(Seq::new(64, |zz: int|
+                    if ((rc as nat) / pow2(zz as nat)) % 2 == 1 { claim.weights@[zz] } else { e_zero() }
+                ));
+                e_mul_spec(segments@[sg], bit_sum)
+            });
+            assert(i_next.drop_last() =~= Seq::new(seg as nat, |sg: int| {
+                let rc = KECCAK_RC[(shape.depth * ((sg as nat) + 1) - step - 1) as int];
+                let bit_sum = e_sum_spec(Seq::new(64, |zz: int|
+                    if ((rc as nat) / pow2(zz as nat)) % 2 == 1 { claim.weights@[zz] } else { e_zero() }
+                ));
+                e_mul_spec(segments@[sg], bit_sum)
+            }));
+        }
+        seg = seg + 1;
+    }
+    let mut mu_sum = E::ZERO;
+    let mut mi: usize = 0;
+    while mi < PACK
+        invariant
+            0 <= mi <= PACK,
+            claim.mu.len() == PACK,
+            mu_sum == e_sum_spec(claim.mu@.subrange(0, mi as int)),
+        decreases PACK - mi,
+    {
+        mu_sum = mu_sum.add_e(claim.mu[mi]);
+        proof {
+            assert(claim.mu@.subrange(0, (mi + 1) as int).drop_last() =~= claim.mu@.subrange(0, mi as int));
+        }
+        mi = mi + 1;
+    }
+    proof {
+        assert(claim.mu@.subrange(0, PACK as int) =~= claim.mu@);
+        let sc = claim.spec_view();
+        let sh = shape.spec_view();
+        let s_proj_1 = Seq::new(PRODUCT_BITS as nat, |cc: int| {
+            let coeff = e_sum_spec(Seq::new(16, |i: int|
+                if ((spec_rmfe_project(i as nat) as nat) / pow2(cc as nat)) % 2 == 1 {
+                    claim.mu@[i]
+                } else {
+                    e_zero()
+                }
+            ));
+            e_mul_spec(coeff, product@[cc])
+        });
+        let s_proj_2 = Seq::new(PRODUCT_BITS as nat, |c: int| {
+            let coeff = e_sum_spec(Seq::new(16, |i: int|
+                if ((spec_rmfe_project(i as nat) as nat) / pow2(c as nat)) % 2 == 1 {
+                    sc.mu[i]
+                } else {
+                    e_zero()
+                }
+            ));
+            e_mul_spec(coeff, product@[c])
+        });
+        assert forall|c: int| 0 <= c < PRODUCT_BITS implies s_proj_1[c] == s_proj_2[c] by {
+            assert(Seq::new(16, |i: int|
+                if ((spec_rmfe_project(i as nat) as nat) / pow2(c as nat)) % 2 == 1 {
+                    claim.mu@[i]
+                } else {
+                    e_zero()
+                }
+            ) =~= Seq::new(16, |i: int|
+                if ((spec_rmfe_project(i as nat) as nat) / pow2(c as nat)) % 2 == 1 {
+                    sc.mu[i]
+                } else {
+                    e_zero()
+                }
+            ));
+        };
+        assert(s_proj_1 =~= s_proj_2);
+        let seg_eq_spec = eq_kernel_spec(sc.point.subrange((sh.log_steps - 4) as int, sc.point.len() as int));
+        assert(segments@ == seg_eq_spec);
+        let s_iota_1 = Seq::new(segs as nat, |sg: int| {
+            let rc = KECCAK_RC[(shape.depth * ((sg as nat) + 1) - step - 1) as int];
+            let bit_sum = e_sum_spec(Seq::new(64, |z: int|
+                if ((rc as nat) / pow2(z as nat)) % 2 == 1 { claim.weights@[z] } else { e_zero() }
+            ));
+            e_mul_spec(segments@[sg], bit_sum)
+        });
+        let s_iota_2 = Seq::new((ROUNDS as nat) / sh.depth, |seg: int| {
+            let rc = KECCAK_RC[(sh.depth * ((seg as nat) + 1) - (step as nat) - 1) as int];
+            let bit_sum = e_sum_spec(Seq::new(64, |z: int|
+                if ((rc as nat) / pow2(z as nat)) % 2 == 1 { sc.weights[z] } else { e_zero() }
+            ));
+            e_mul_spec(seg_eq_spec[seg], bit_sum)
+        });
+        assert forall|sg: int| 0 <= sg < segs implies s_iota_1[sg] == s_iota_2[sg] by {
+            let rc = KECCAK_RC[(shape.depth * ((sg as nat) + 1) - step - 1) as int];
+            assert(Seq::new(64, |z: int|
+                if ((rc as nat) / pow2(z as nat)) % 2 == 1 { claim.weights@[z] } else { e_zero() }
+            ) =~= Seq::new(64, |z: int|
+                if ((rc as nat) / pow2(z as nat)) % 2 == 1 { sc.weights[z] } else { e_zero() }
+            ));
+        };
+        assert(s_iota_1 =~= s_iota_2);
+    }
+    require(
+        projected.add_e(iota.mul_e(mu_sum)).eq_e(claim.value),
+        VerifierError::KeccakProduct,
+    )
+}
+
+fn check_keccak_local(
+    eq_z: &[E],
+    eq_lane: &[E],
+    Ghost(local): Ghost<Seq<E>>,
+    claim_weights: &[E],
+    kappa: E,
+    t: &[E],
+    value: E,
+) -> (res: Result<(), VerifierError>)
+    requires
+        local.len() == LOCAL_BITS,
+        eq_z@ == eq_kernel_spec(local.subrange(0, 6)),
+        eq_lane@ == eq_kernel_spec(local.subrange(6, 11)),
+        eq_z.len() == 64,
+        eq_lane.len() == 32,
+        claim_weights.len() == BITS,
+        t.len() == 3,
+    ensures
+        res is Ok <==> spec_keccak_local_ok(local, claim_weights@, kappa, t@, value),
+{
+    proof { reveal(spec_keccak_local_ok); }
+    let ghost eq = eq_kernel_spec(local);
+    let ghost prods = Seq::new(BITS as nat, |j: int| e_mul_spec(eq[j], claim_weights@[j]));
+    let mut at_local = E::ZERO;
+    let mut lane: usize = 0;
+    while lane < STATE_LANES
+        invariant
+            0 <= lane <= STATE_LANES,
+            local.len() == LOCAL_BITS,
+            eq == eq_kernel_spec(local),
+            prods == Seq::new(BITS as nat, |j: int| e_mul_spec(eq[j], claim_weights@[j])),
+            eq_z@ == eq_kernel_spec(local.subrange(0, 6)),
+            eq_lane@ == eq_kernel_spec(local.subrange(6, 11)),
+            eq_z.len() == 64,
+            eq_lane.len() == 32,
+            claim_weights.len() == BITS,
+            at_local == e_sum_spec(Seq::new(lane as nat, |l: int|
+                e_sum_spec(Seq::new(64, |z: int| prods[64 * l + z]))
+            )),
+        decreases STATE_LANES - lane,
+    {
+        let mut lane_dot = E::ZERO;
+        let mut z: usize = 0;
+        while z < 64
+            invariant
+                0 <= z <= 64,
+                lane < STATE_LANES,
+                eq_z.len() == 64,
+                claim_weights.len() == BITS,
+                lane_dot == e_sum_spec(Seq::new(z as nat, |zz: int|
+                    e_mul_spec(eq_z@[zz], claim_weights@[64 * (lane as int) + zz])
+                )),
+            decreases 64 - z,
+        {
+            lane_dot = lane_dot.add_e(eq_z[z].mul_e(claim_weights[64 * lane + z]));
+            proof {
+                let s_next = Seq::new((z + 1) as nat, |zz: int|
+                    e_mul_spec(eq_z@[zz], claim_weights@[64 * (lane as int) + zz])
+                );
+                assert(s_next.drop_last() =~= Seq::new(z as nat, |zz: int|
+                    e_mul_spec(eq_z@[zz], claim_weights@[64 * (lane as int) + zz])
+                ));
+            }
+            z = z + 1;
+        }
+        let scaled_lane = eq_lane[lane].mul_e(lane_dot);
+        proof {
+            let inner = Seq::new(64, |zz: int| e_mul_spec(eq_z@[zz], claim_weights@[64 * (lane as int) + zz]));
+            lemma_e_sum_scale_left(eq_lane@[lane as int], inner);
+            let s_scaled = Seq::new(64, |zz: int| e_mul_spec(eq_lane@[lane as int], inner[zz]));
+            let s_want = Seq::new(64, |zz: int| prods[64 * (lane as int) + zz]);
+            assert forall|zz: int| 0 <= zz < 64 implies s_scaled[zz] == s_want[zz] by {
+                lemma_eq_kernel_split_6_5(local, lane as nat, zz as nat);
+                lemma_e_mul_assoc(eq_lane@[lane as int], eq_z@[zz], claim_weights@[64 * (lane as int) + zz]);
+                lemma_e_mul_comm(eq_lane@[lane as int], eq_z@[zz]);
+            };
+            assert(s_scaled =~= s_want);
+            let outer_next = Seq::new((lane + 1) as nat, |l: int|
+                e_sum_spec(Seq::new(64, |zz: int| prods[64 * l + zz]))
+            );
+            assert(outer_next.drop_last() =~= Seq::new(lane as nat, |l: int|
+                e_sum_spec(Seq::new(64, |zz: int| prods[64 * l + zz]))
+            ));
+        }
+        at_local = at_local.add_e(scaled_lane);
+        lane = lane + 1;
+    }
+    proof {
+        reveal_with_fuel(pow2, 12);
+        lemma_e_sum_1600_to_25x64(prods, STATE_LANES as nat);
+        assert(prods.subrange(0, BITS as int) =~= prods);
+        lemma_dot_eq_sum(eq.subrange(0, BITS as int), claim_weights@);
+        assert(Seq::new(BITS as nat, |j: int| e_mul_spec(eq.subrange(0, BITS as int)[j], claim_weights@[j])) =~= prods);
+    }
+    let chi_val = kappa.mul_e(t[0]).add_e(kappa.add_e(t[1]).mul_e(t[2]));
+    require(
+        at_local.mul_e(chi_val).eq_e(value),
+        VerifierError::KeccakLayer,
+    )
+}
+
+fn build_pre_transpose_weights(
+    eq_z: &[E],
+    eq_lane: &[E],
+    Ghost(local): Ghost<Seq<E>>,
+    beta: E,
+) -> (out: Vec<E>)
+    requires
+        local.len() == LOCAL_BITS,
+        eq_z@ == eq_kernel_spec(local.subrange(0, 6)),
+        eq_lane@ == eq_kernel_spec(local.subrange(6, 11)),
+        eq_z.len() == 64,
+        eq_lane.len() == 32,
+    ensures
+        out.len() == BITS,
+        out@ == spec_keccak_pre_w(local, beta),
+{
+    proof { reveal(spec_keccak_pre_w); }
+    let mut lane_weights: Vec<E> = Vec::new();
+    let mut lane: usize = 0;
+    while lane < STATE_LANES
+        invariant
+            0 <= lane <= STATE_LANES,
+            eq_lane.len() == 32,
+            lane_weights.len() == lane,
+            forall|l: int| 0 <= l < lane ==> {
+                let l4 = (along_spec((64 * l) as nat, 4) / 64) as int;
+                let l3 = (along_spec((64 * l) as nat, 3) / 64) as int;
+                #[trigger] lane_weights@[l] == e_add_spec(
+                    eq_lane@[l],
+                    e_mul_spec(beta, e_add_spec(eq_lane@[l4], e_mul_spec(beta, eq_lane@[l3]))),
+                )
+            },
+        decreases STATE_LANES - lane,
+    {
+        let s4 = eq_lane[along(64 * lane, 4) / 64];
+        let s3 = eq_lane[along(64 * lane, 3) / 64];
+        lane_weights.push(eq_lane[lane].add_e(beta.mul_e(s4.add_e(beta.mul_e(s3)))));
+        lane = lane + 1;
+    }
+    let mut weights: Vec<E> = Vec::new();
+    let mut j: usize = 0;
+    while j < BITS
+        invariant
+            0 <= j <= BITS,
+            local.len() == LOCAL_BITS,
+            eq_z@ == eq_kernel_spec(local.subrange(0, 6)),
+            eq_lane@ == eq_kernel_spec(local.subrange(6, 11)),
+            lane_weights.len() == STATE_LANES,
+            forall|l: int| 0 <= l < STATE_LANES ==> {
+                let l4 = (along_spec((64 * l) as nat, 4) / 64) as int;
+                let l3 = (along_spec((64 * l) as nat, 3) / 64) as int;
+                #[trigger] lane_weights@[l] == e_add_spec(
+                    eq_lane@[l],
+                    e_mul_spec(beta, e_add_spec(eq_lane@[l4], e_mul_spec(beta, eq_lane@[l3]))),
+                )
+            },
+            eq_z.len() == 64,
+            weights.len() == j,
+            forall|k: int| 0 <= k < j ==> {
+                let eq = eq_kernel_spec(local);
+                let a4 = spec_keccak_along(k as nat, 4) as int;
+                let a3 = spec_keccak_along(k as nat, 3) as int;
+                #[trigger] weights@[k] == e_add_spec(
+                    eq[k],
+                    e_mul_spec(beta, e_add_spec(eq[a4], e_mul_spec(beta, eq[a3]))),
+                )
+            },
+        decreases BITS - j,
+    {
+        let wj = lane_weights[j / 64].mul_e(eq_z[j % 64]);
+        proof {
+            let l = (j / 64) as nat;
+            let z = (j % 64) as nat;
+            let l4 = along_spec(64 * l, 4) / 64;
+            let l3 = along_spec(64 * l, 3) / 64;
+            assert(l4 < 25 && l3 < 25);
+            assert(spec_keccak_along(j as nat, 4) == 64 * l4 + z);
+            assert(spec_keccak_along(j as nat, 3) == 64 * l3 + z);
+            lemma_eq_kernel_split_6_5(local, l, z);
+            lemma_eq_kernel_split_6_5(local, l4, z);
+            lemma_eq_kernel_split_6_5(local, l3, z);
+            let ez = eq_z@[z as int];
+            let el = eq_lane@[l as int];
+            let e4 = eq_lane@[l4 as int];
+            let e3 = eq_lane@[l3 as int];
+            lemma_e_mul_distrib_left(el, e_mul_spec(beta, e_add_spec(e4, e_mul_spec(beta, e3))), ez);
+            lemma_e_mul_comm(el, ez);
+            lemma_e_mul_assoc(beta, e_add_spec(e4, e_mul_spec(beta, e3)), ez);
+            lemma_e_mul_distrib_left(e4, e_mul_spec(beta, e3), ez);
+            lemma_e_mul_comm(e4, ez);
+            lemma_e_mul_assoc(beta, e3, ez);
+            lemma_e_mul_comm(e3, ez);
+        }
+        weights.push(wj);
+        j = j + 1;
+    }
+    proof {
+        assert(weights@ =~= Seq::new(BITS as nat, |k: int| {
+            let eq = eq_kernel_spec(local);
+            let a4 = spec_keccak_along(k as nat, 4) as int;
+            let a3 = spec_keccak_along(k as nat, 3) as int;
+            e_add_spec(
+                eq[k],
+                e_mul_spec(beta, e_add_spec(eq[a4], e_mul_spec(beta, eq[a3]))),
+            )
+        }));
+    }
+    weights
 }
 
 /// A claim on the states `step` layers below the committed outputs becomes one on the states a layer further down.
@@ -1654,107 +2390,21 @@ fn verify_layer(
             final(transcript).sponge.ground is None &&
             res.unwrap().wf(shape, segment_bits)
         ),
+        old(transcript).checked ==> (
+            match spec_verify_keccak_layer(shape.spec_view(), step as nat, claim.spec_view(), old(transcript).spec_state()) {
+                None => res is Err,
+                Some((exp_claim, exp_st)) =>
+                    res is Ok &&
+                    res.unwrap().spec_view() == exp_claim &&
+                    final(transcript).spec_state() == exp_st,
+            }
+        ),
 {
-    let pb = shape.pack_bits();
-    let segs = shape.segments();
+    proof { reveal(spec_verify_keccak_layer); }
     // 1] The product polynomial: the claim's weighted sum of the packs' unprojected chi.
     let product = transcript.next_scalars(PRODUCT_BITS)?;
     if transcript.checked() {
-        let mut projected = E::ZERO;
-        let mut c: usize = 0;
-        while c < PRODUCT_BITS
-            invariant
-                0 <= c <= PRODUCT_BITS,
-                product.len() == PRODUCT_BITS,
-                claim.mu.len() == PACK,
-            decreases PRODUCT_BITS - c,
-        {
-            let mut functional = E::ZERO;
-            let mut i: usize = 0;
-            while i < PACK
-                invariant
-                    0 <= i <= PACK,
-                    claim.mu.len() == PACK,
-                    c < PRODUCT_BITS,
-                decreases PACK - i,
-            {
-                if ((RMFE_PROJECT[i] >> (c as u64)) & 1u64) == 1u64 {
-                    functional = functional.add_e(claim.mu[i]);
-                }
-                i = i + 1;
-            }
-            projected = projected.add_e(functional.mul_e(product[c]));
-            c = c + 1;
-        }
-        // iota flips known positions of lane 0 in every instance.
-        let mut seg_pt: Vec<E> = Vec::new();
-        let mut si: usize = pb;
-        while si < claim.point.len()
-            invariant
-                pb <= si <= claim.point.len(),
-                claim.point.len() == pb + segment_bits,
-                seg_pt.len() == si - pb,
-            decreases claim.point.len() - si,
-        {
-            seg_pt.push(claim.point[si]);
-            si = si + 1;
-        }
-        let segments = eq_kernel(seg_pt.as_slice());
-        let mut iota = E::ZERO;
-        let mut seg: usize = 0;
-        while seg < segs
-            invariant
-                0 <= seg <= segs,
-                segs == shape.segments_spec(),
-                shape.wf(),
-                step < shape.depth,
-                segments.len() as nat == pow2(segment_bits as nat),
-                segs <= segments.len(),
-                claim.weights.len() == BITS,
-            decreases segs - seg,
-        {
-            proof {
-                vstd::arithmetic::div_mod::lemma_fundamental_div_mod(ROUNDS as int, shape.depth as int);
-                assert(segs * shape.depth == ROUNDS) by (nonlinear_arith)
-                    requires ROUNDS == shape.depth * segs + ROUNDS % shape.depth, ROUNDS % shape.depth == 0;
-                assert(shape.depth * (seg + 1) <= ROUNDS) by (nonlinear_arith)
-                    requires seg < segs, segs * shape.depth == ROUNDS, shape.depth > 0;
-                assert(shape.depth * (seg + 1) >= shape.depth) by (nonlinear_arith)
-                    requires shape.depth > 0;
-            }
-            let rc_idx = shape.depth * (seg + 1) - step - 1;
-            let constant = KECCAK_RC[rc_idx];
-            let mut lane0_sum = E::ZERO;
-            let mut z: usize = 0;
-            while z < 64
-                invariant
-                    0 <= z <= 64,
-                    claim.weights.len() == BITS,
-                decreases 64 - z,
-            {
-                if ((constant >> (z as u64)) & 1u64) == 1u64 {
-                    lane0_sum = lane0_sum.add_e(claim.weights[z]);
-                }
-                z = z + 1;
-            }
-            iota = iota.add_e(segments[seg].mul_e(lane0_sum));
-            seg = seg + 1;
-        }
-        let mut mu_sum = E::ZERO;
-        let mut mi: usize = 0;
-        while mi < PACK
-            invariant
-                0 <= mi <= PACK,
-                claim.mu.len() == PACK,
-            decreases PACK - mi,
-        {
-            mu_sum = mu_sum.add_e(claim.mu[mi]);
-            mi = mi + 1;
-        }
-        require(
-            projected.add_e(iota.mul_e(mu_sum)).eq_e(claim.value),
-            VerifierError::KeccakProduct,
-        )?;
+        check_keccak_product(shape, segment_bits, step, claim, product.as_slice())?;
     }
 
     // 2] At a random point a pack is one field element, and the polynomial's value a sumcheck claim.
@@ -1767,10 +2417,17 @@ fn verify_layer(
         invariant
             0 <= ki <= PACK,
             mu.len() == PACK,
+            kappa == e_sum_spec(mu@.subrange(0, ki as int)),
         decreases PACK - ki,
     {
         kappa = kappa.add_e(mu[ki]);
+        proof {
+            assert(mu@.subrange(0, (ki + 1) as int).drop_last() =~= mu@.subrange(0, ki as int));
+        }
         ki = ki + 1;
+    }
+    proof {
+        assert(mu@.subrange(0, PACK as int) =~= mu@);
     }
     let value = poly_eval(product.as_slice(), s);
 
@@ -1781,15 +2438,22 @@ fn verify_layer(
         invariant
             0 <= ei <= claim.point.len(),
             equalities.len() == ei,
+            forall|k: int| 0 <= k < ei ==> equalities@[k] == Some(claim.point@[k]),
         decreases claim.point.len() - ei,
     {
         equalities.push(Some(claim.point[ei]));
         ei = ei + 1;
     }
+    proof {
+        assert(equalities@ =~= Seq::new(claim.point@.len(), |i: int| Some(claim.point@[i])));
+    }
     let (point, value) = sumcheck(transcript, value, 3, equalities.as_slice())?;
 
     // 4] The bit position: `sum_j w[j] (kappa T[j] + (kappa + T[j + 1]) T[j + 2])`.
     let local_eqs: [Option<E>; LOCAL_BITS] = [None; LOCAL_BITS];
+    proof {
+        assert(local_eqs@ =~= Seq::new(LOCAL_BITS as nat, |_i: int| None::<E>));
+    }
     let (local, value) = sumcheck(transcript, value, 4, local_eqs.as_slice())?;
     let t = transcript.next_scalars(3)?;
 
@@ -1800,6 +2464,7 @@ fn verify_layer(
             0 <= zi <= 6,
             local.len() == LOCAL_BITS,
             local_z.len() == zi,
+            local_z@ =~= local@.subrange(0, zi as int),
         decreases 6 - zi,
     {
         local_z.push(local[zi]);
@@ -1812,6 +2477,7 @@ fn verify_layer(
             6 <= li <= LOCAL_BITS,
             local.len() == LOCAL_BITS,
             local_lane.len() == li - 6,
+            local_lane@ =~= local@.subrange(6, li as int),
         decreases LOCAL_BITS - li,
     {
         local_lane.push(local[li]);
@@ -1827,69 +2493,21 @@ fn verify_layer(
     }
 
     if transcript.checked() {
-        let mut at_local = E::ZERO;
-        let mut lane: usize = 0;
-        while lane < STATE_LANES
-            invariant
-                0 <= lane <= STATE_LANES,
-                eq_z.len() == 64,
-                eq_lane.len() == 32,
-                claim.weights.len() == BITS,
-            decreases STATE_LANES - lane,
-        {
-            let mut lane_dot = E::ZERO;
-            let mut z: usize = 0;
-            while z < 64
-                invariant
-                    0 <= z <= 64,
-                    lane < STATE_LANES,
-                    eq_z.len() == 64,
-                    claim.weights.len() == BITS,
-                decreases 64 - z,
-            {
-                lane_dot = lane_dot.add_e(eq_z[z].mul_e(claim.weights[64 * lane + z]));
-                z = z + 1;
-            }
-            at_local = at_local.add_e(eq_lane[lane].mul_e(lane_dot));
-            lane = lane + 1;
-        }
-        let chi_val = kappa.mul_e(t[0]).add_e(kappa.add_e(t[1]).mul_e(t[2]));
-        require(
-            at_local.mul_e(chi_val).eq_e(value),
-            VerifierError::KeccakLayer,
+        check_keccak_local(
+            eq_z.as_slice(),
+            eq_lane.as_slice(),
+            Ghost(local@),
+            claim.weights.as_slice(),
+            kappa,
+            t.as_slice(),
+            value,
         )?;
     }
 
     // 5] Combine `t[0], t[1], t[2]` with `beta` and pull through `linear_transpose`.
     transcript.grind_check(grinding_bits(2))?;
     let beta = transcript.sample();
-    let mut lane_weights: Vec<E> = Vec::new();
-    let mut lane: usize = 0;
-    while lane < STATE_LANES
-        invariant
-            0 <= lane <= STATE_LANES,
-            eq_lane.len() == 32,
-            lane_weights.len() == lane,
-        decreases STATE_LANES - lane,
-    {
-        let s4 = eq_lane[along(64 * lane, 4) / 64];
-        let s3 = eq_lane[along(64 * lane, 3) / 64];
-        lane_weights.push(eq_lane[lane].add_e(beta.mul_e(s4.add_e(beta.mul_e(s3)))));
-        lane = lane + 1;
-    }
-    let mut weights: Vec<E> = Vec::new();
-    let mut j: usize = 0;
-    while j < BITS
-        invariant
-            0 <= j <= BITS,
-            lane_weights.len() == STATE_LANES,
-            eq_z.len() == 64,
-            weights.len() == j,
-        decreases BITS - j,
-    {
-        weights.push(lane_weights[j / 64].mul_e(eq_z[j % 64]));
-        j = j + 1;
-    }
+    let weights = build_pre_transpose_weights(eq_z.as_slice(), eq_lane.as_slice(), Ghost(local@), beta);
     let next_weights = linear_transpose(weights.as_slice());
     let next_value = t[0].add_e(beta.mul_e(t[1].add_e(beta.mul_e(t[2]))));
     Ok(Claim {
@@ -1898,6 +2516,253 @@ fn verify_layer(
         point,
         weights: next_weights,
     })
+}
+
+fn compute_slot_weights(
+    shape: KeccakShape,
+    segment_bits: usize,
+    claim: &Claim,
+    first: usize,
+    count: usize,
+    sb: usize,
+    slot: &[E],
+) -> (row: Vec<E>)
+    requires
+        shape.wf(),
+        segment_bits <= 5,
+        shape.segments_spec() <= pow2(segment_bits as nat),
+        claim.wf(shape, segment_bits),
+        first + count <= shape.segments_spec(),
+        sb as nat == spec_keccak_slot_bits(shape.spec_view()),
+        sb <= 10,
+        (STATE_LANES * shape.segments_spec()) <= pow2(sb as nat),
+        slot.len() == sb,
+    ensures
+        row.len() == 64,
+        row@ == Seq::new(64, |z: int|
+            e_sum_spec(Seq::new(pow2(sb as nat), |s: int|
+                e_mul_spec(
+                    eq_kernel_spec(slot@)[s],
+                    spec_keccak_slot_weight_cell(shape.spec_view(), claim.spec_view(), first as nat, count as nat, s as nat, z as nat),
+                )
+            ))
+        ),
+{
+    let pb = shape.pack_bits();
+    let mut seg_pt: Vec<E> = Vec::new();
+    let mut pi: usize = pb;
+    while pi < claim.point.len()
+        invariant
+            pb <= pi <= claim.point.len(),
+            claim.point.len() == pb + segment_bits,
+            seg_pt.len() == pi - pb,
+            seg_pt@ =~= claim.point@.subrange(pb as int, pi as int),
+        decreases claim.point.len() - pi,
+    {
+        seg_pt.push(claim.point[pi]);
+        pi = pi + 1;
+    }
+    let segments = eq_kernel(seg_pt.as_slice());
+    let slots = eq_kernel(slot);
+    let mut row: Vec<E> = Vec::new();
+    let mut r0: usize = 0;
+    while r0 < 64
+        invariant
+            0 <= r0 <= 64,
+            row.len() == r0,
+            forall|z: int| 0 <= z < r0 ==> row@[z] == e_zero(),
+        decreases 64 - r0,
+    {
+        row.push(E::ZERO);
+        r0 = r0 + 1;
+    }
+    let mut segment: usize = 0;
+    while segment < count
+        invariant
+            0 <= segment <= count,
+            first + count <= shape.segments_spec(),
+            shape.wf(),
+            pb == shape.log_steps - 4,
+            seg_pt@ =~= claim.point@.subrange(pb as int, claim.point@.len() as int),
+            segments@ == eq_kernel_spec(seg_pt@),
+            slots@ == eq_kernel_spec(slot@),
+            segments.len() as nat == pow2(segment_bits as nat),
+            shape.segments_spec() <= segments.len(),
+            slots.len() as nat == pow2(sb as nat),
+            STATE_LANES * shape.segments_spec() <= slots.len(),
+            claim.weights.len() == BITS,
+            row.len() == 64,
+            forall|z: int| 0 <= z < 64 ==> row@[z] == e_sum_spec(Seq::new((25 * segment) as nat, |idx: int| {
+                let s = (25 * (first as int) + idx) as nat;
+                e_mul_spec(
+                    slots@[s as int],
+                    spec_keccak_slot_weight_cell(shape.spec_view(), claim.spec_view(), first as nat, count as nat, s, z as nat),
+                )
+            })),
+        decreases count - segment,
+    {
+        let mut lane: usize = 0;
+        while lane < STATE_LANES
+            invariant
+                0 <= lane <= STATE_LANES,
+                segment < count,
+                first + count <= shape.segments_spec(),
+                shape.wf(),
+                pb == shape.log_steps - 4,
+                seg_pt@ =~= claim.point@.subrange(pb as int, claim.point@.len() as int),
+                segments@ == eq_kernel_spec(seg_pt@),
+                slots@ == eq_kernel_spec(slot@),
+                segments.len() >= shape.segments_spec(),
+                slots.len() as nat == pow2(sb as nat),
+                slots.len() >= STATE_LANES * shape.segments_spec(),
+                claim.weights.len() == BITS,
+                row.len() == 64,
+                forall|z: int| 0 <= z < 64 ==> row@[z] == e_sum_spec(Seq::new((25 * segment + lane) as nat, |idx: int| {
+                    let s = (25 * (first as int) + idx) as nat;
+                    e_mul_spec(
+                        slots@[s as int],
+                        spec_keccak_slot_weight_cell(shape.spec_view(), claim.spec_view(), first as nat, count as nat, s, z as nat),
+                    )
+                })),
+            decreases STATE_LANES - lane,
+        {
+            proof {
+                assert(STATE_LANES * (first + segment) + lane < STATE_LANES * shape.segments_spec()) by (nonlinear_arith)
+                    requires first + segment < shape.segments_spec(), lane < STATE_LANES, STATE_LANES == 25;
+            }
+            let s_idx = STATE_LANES * (first + segment) + lane;
+            let scale = segments[segment].mul_e(slots[s_idx]);
+            let ghost row_before = row@;
+            let mut z: usize = 0;
+            while z < 64
+                invariant
+                    0 <= z <= 64,
+                    segment < count,
+                    lane < STATE_LANES,
+                    first + count <= shape.segments_spec(),
+                    shape.wf(),
+                    pb == shape.log_steps - 4,
+                    seg_pt@ =~= claim.point@.subrange(pb as int, claim.point@.len() as int),
+                    segments@ == eq_kernel_spec(seg_pt@),
+                    segments.len() >= shape.segments_spec(),
+                    slots@ == eq_kernel_spec(slot@),
+                    s_idx == 25 * (first + segment) + lane,
+                    s_idx < slots.len(),
+                    scale == e_mul_spec(segments@[segment as int], slots@[s_idx as int]),
+                    claim.weights.len() == BITS,
+                    row.len() == 64,
+                    row_before.len() == 64,
+                    forall|zz: int| z <= zz < 64 ==> row@[zz] == row_before[zz],
+                    forall|zz: int| 0 <= zz < 64 ==> row_before[zz] == e_sum_spec(Seq::new((25 * segment + lane) as nat, |idx: int| {
+                        let s = (25 * (first as int) + idx) as nat;
+                        e_mul_spec(
+                            slots@[s as int],
+                            spec_keccak_slot_weight_cell(shape.spec_view(), claim.spec_view(), first as nat, count as nat, s, zz as nat),
+                        )
+                    })),
+                    forall|zz: int| 0 <= zz < z ==> row@[zz] == e_sum_spec(Seq::new((25 * segment + lane + 1) as nat, |idx: int| {
+                        let s = (25 * (first as int) + idx) as nat;
+                        e_mul_spec(
+                            slots@[s as int],
+                            spec_keccak_slot_weight_cell(shape.spec_view(), claim.spec_view(), first as nat, count as nat, s, zz as nat),
+                        )
+                    })),
+                decreases 64 - z,
+            {
+                let cur = row[z];
+                let w = claim.weights[64 * lane + z];
+                let term = scale.mul_e(w);
+                row.set(z, cur.add_e(term));
+                proof {
+                    lemma_e_mul_comm(segments@[segment as int], slots@[s_idx as int]);
+                    lemma_e_mul_assoc(slots@[s_idx as int], segments@[segment as int], w);
+                    assert(((s_idx - 25 * first) / 25) == segment);
+                    assert(((s_idx - 25 * first) % 25) == lane);
+                    let s_next = Seq::new((25 * segment + lane + 1) as nat, |idx: int| {
+                        let s = (25 * (first as int) + idx) as nat;
+                        e_mul_spec(
+                            slots@[s as int],
+                            spec_keccak_slot_weight_cell(shape.spec_view(), claim.spec_view(), first as nat, count as nat, s, z as nat),
+                        )
+                    });
+                    assert(s_next.drop_last() =~= Seq::new((25 * segment + lane) as nat, |idx: int| {
+                        let s = (25 * (first as int) + idx) as nat;
+                        e_mul_spec(
+                            slots@[s as int],
+                            spec_keccak_slot_weight_cell(shape.spec_view(), claim.spec_view(), first as nat, count as nat, s, z as nat),
+                        )
+                    }));
+                    assert(cur == row_before[z as int]);
+                    assert(s_next.last() == term);
+                    assert(row@[z as int] == e_sum_spec(s_next));
+                }
+                z = z + 1;
+            }
+            lane = lane + 1;
+        }
+        segment = segment + 1;
+    }
+    proof {
+        let total_slots = pow2(sb as nat);
+        let lo_end = (25 * first) as int;
+        let mid_end = (25 * (first + count)) as int;
+        assert(0 <= lo_end <= mid_end <= total_slots as int) by (nonlinear_arith)
+            requires
+                lo_end == 25 * (first as int),
+                mid_end == 25 * ((first + count) as int),
+                first + count <= shape.segments_spec(),
+                25 * shape.segments_spec() <= total_slots;
+        assert forall|z: int| 0 <= z < 64 implies
+            row@[z] == e_sum_spec(Seq::new(total_slots, |s: int|
+                e_mul_spec(
+                    eq_kernel_spec(slot@)[s],
+                    spec_keccak_slot_weight_cell(shape.spec_view(), claim.spec_view(), first as nat, count as nat, s as nat, z as nat),
+                )
+            ))
+        by {
+            let full = Seq::new(total_slots, |s: int|
+                e_mul_spec(
+                    slots@[s],
+                    spec_keccak_slot_weight_cell(shape.spec_view(), claim.spec_view(), first as nat, count as nat, s as nat, z as nat),
+                )
+            );
+            let p_lo = full.subrange(0, lo_end);
+            let p_mid = full.subrange(lo_end, mid_end);
+            let p_hi = full.subrange(mid_end, total_slots as int);
+            assert(full =~= (p_lo + p_mid) + p_hi);
+            assert(p_mid =~= Seq::new((25 * count) as nat, |idx: int| {
+                let s = (25 * (first as int) + idx) as nat;
+                e_mul_spec(
+                    slots@[s as int],
+                    spec_keccak_slot_weight_cell(shape.spec_view(), claim.spec_view(), first as nat, count as nat, s, z as nat),
+                )
+            }));
+            assert forall|i: int| 0 <= i < p_lo.len() implies p_lo[i] == e_zero() by {
+                lemma_e_mul_comm(slots@[i], e_zero());
+                lemma_e_mul_zero(slots@[i]);
+            };
+            assert forall|i: int| 0 <= i < p_hi.len() implies p_hi[i] == e_zero() by {
+                lemma_e_mul_comm(slots@[mid_end + i], e_zero());
+                lemma_e_mul_zero(slots@[mid_end + i]);
+            };
+            lemma_e_sum_zero_seq(p_lo);
+            lemma_e_sum_zero_seq(p_hi);
+            lemma_e_sum_concat(p_lo, p_mid);
+            lemma_e_sum_concat(p_lo + p_mid, p_hi);
+            lemma_e_add_comm(e_zero(), e_sum_spec(p_mid));
+            lemma_e_add_zero(e_sum_spec(p_mid));
+            lemma_e_add_zero(e_sum_spec(p_lo + p_mid));
+        };
+        assert(row@ =~= Seq::new(64, |z: int|
+            e_sum_spec(Seq::new(pow2(sb as nat), |s: int|
+                e_mul_spec(
+                    eq_kernel_spec(slot@)[s],
+                    spec_keccak_slot_weight_cell(shape.spec_view(), claim.spec_view(), first as nat, count as nat, s as nat, z as nat),
+                )
+            ))
+        ));
+    }
+    row
 }
 
 /// A sumcheck over the slot: the point it ends on, the weight the claim puts on each slice there, and what is left to match.
@@ -1929,7 +2794,19 @@ fn open(
             (STATE_LANES * shape.segments_spec()) <= pow2(res.unwrap().0.len() as nat) &&
             res.unwrap().1.len() == 64
         ),
+        old(transcript).checked ==> (
+            match spec_keccak_open(shape.spec_view(), claim.spec_view(), first as nat, count as nat, value, old(transcript).spec_state()) {
+                None => res is Err,
+                Some((exp_slot, exp_w, exp_val, exp_st)) =>
+                    res is Ok &&
+                    res.unwrap().0@ == exp_slot &&
+                    res.unwrap().1@ == exp_w &&
+                    res.unwrap().2 == exp_val &&
+                    final(transcript).spec_state() == exp_st,
+            }
+        ),
 {
+    proof { reveal(spec_keccak_open); }
     let sb = shape.slot_bits();
     let mut slot_eqs: Vec<Option<E>> = Vec::new();
     let mut si: usize = 0;
@@ -1937,86 +2814,17 @@ fn open(
         invariant
             0 <= si <= sb,
             slot_eqs.len() == si,
+            forall|k: int| 0 <= k < si ==> slot_eqs@[k] is None,
         decreases sb - si,
     {
         slot_eqs.push(None);
         si = si + 1;
     }
+    proof {
+        assert(slot_eqs@ =~= Seq::new(sb as nat, |_i: int| None::<E>));
+    }
     let (slot, value) = sumcheck(transcript, value, 3, slot_eqs.as_slice())?;
-
-    let pb = shape.pack_bits();
-    let mut seg_pt: Vec<E> = Vec::new();
-    let mut pi: usize = pb;
-    while pi < claim.point.len()
-        invariant
-            pb <= pi <= claim.point.len(),
-            claim.point.len() == pb + segment_bits,
-            seg_pt.len() == pi - pb,
-        decreases claim.point.len() - pi,
-    {
-        seg_pt.push(claim.point[pi]);
-        pi = pi + 1;
-    }
-    let segments = eq_kernel(seg_pt.as_slice());
-    let slots = eq_kernel(slot.as_slice());
-    let mut row: Vec<E> = Vec::new();
-    let mut r0: usize = 0;
-    while r0 < 64
-        invariant
-            0 <= r0 <= 64,
-            row.len() == r0,
-        decreases 64 - r0,
-    {
-        row.push(E::ZERO);
-        r0 = r0 + 1;
-    }
-    let mut segment: usize = 0;
-    while segment < count
-        invariant
-            0 <= segment <= count,
-            first + count <= shape.segments_spec(),
-            segments.len() as nat == pow2(segment_bits as nat),
-            shape.segments_spec() <= segments.len(),
-            slots.len() as nat == pow2(sb as nat),
-            STATE_LANES * shape.segments_spec() <= slots.len(),
-            claim.weights.len() == BITS,
-            row.len() == 64,
-        decreases count - segment,
-    {
-        let mut lane: usize = 0;
-        while lane < STATE_LANES
-            invariant
-                0 <= lane <= STATE_LANES,
-                segment < count,
-                first + count <= shape.segments_spec(),
-                segments.len() >= shape.segments_spec(),
-                slots.len() >= STATE_LANES * shape.segments_spec(),
-                claim.weights.len() == BITS,
-                row.len() == 64,
-            decreases STATE_LANES - lane,
-        {
-            proof {
-                assert(STATE_LANES * (first + segment) + lane < STATE_LANES * shape.segments_spec()) by (nonlinear_arith)
-                    requires first + segment < shape.segments_spec(), lane < STATE_LANES, STATE_LANES == 25;
-            }
-            let scale = segments[segment].mul_e(slots[STATE_LANES * (first + segment) + lane]);
-            let mut z: usize = 0;
-            while z < 64
-                invariant
-                    0 <= z <= 64,
-                    lane < STATE_LANES,
-                    claim.weights.len() == BITS,
-                    row.len() == 64,
-                decreases 64 - z,
-            {
-                let cur = row[z];
-                row.set(z, cur.add_e(scale.mul_e(claim.weights[64 * lane + z])));
-                z = z + 1;
-            }
-            lane = lane + 1;
-        }
-        segment = segment + 1;
-    }
+    let row = compute_slot_weights(shape, segment_bits, claim, first, count, sb, slot.as_slice());
     Ok((slot, row, value))
 }
 
@@ -2025,6 +2833,19 @@ fn open(
 pub struct KeccakOpenings {
     pub outputs: Option<(Vec<E>, E)>,
     pub inputs: (Vec<E>, Vec<E>),
+}
+
+impl KeccakOpenings {
+    pub open spec fn spec_view(&self) -> SpecKeccakOpenings {
+        SpecKeccakOpenings {
+            output_claim: match self.outputs {
+                None => None,
+                Some((pt, w)) => Some((pt@, w)),
+            },
+            input_point: self.inputs.0@,
+            input_slices: self.inputs.1@,
+        }
+    }
 }
 
 /// The Keccak GKR reduction: a random claim on every segment's output at `instance`,
@@ -2055,7 +2876,17 @@ pub fn verify_keccak(
             res.unwrap().inputs.0.len() == shape.log_steps + log2_ceil_keccak_slots(shape) &&
             (res.unwrap().outputs is Some ==> res.unwrap().outputs.unwrap().0.len() == shape.log_steps + log2_ceil_keccak_slots(shape))
         ),
+        (old(transcript).checked && instance.len() == shape.log_steps && output.len() == STATE_LANES && shape.log_steps >= PACK_BITS) ==> (
+            match spec_verify_keccak(shape.spec_view(), instance@, output@, old(transcript).spec_state()) {
+                None => res is Err,
+                Some((exp_openings, exp_st)) =>
+                    res is Ok &&
+                    res.unwrap().spec_view() == exp_openings &&
+                    final(transcript).spec_state() == exp_st,
+            }
+        ),
 {
+    proof { reveal(spec_verify_keccak); }
     require(
         instance.len() == shape.log_steps && output.len() == STATE_LANES && shape.log_steps >= PACK_BITS,
         VerifierError::AnnouncedTableSizes,
@@ -2063,6 +2894,7 @@ pub fn verify_keccak(
     let segs = shape.segments();
     let segment_bits = log2_ceil(segs as u64);
     proof {
+        lemma_spec_log2_ceil_unique(segs as nat, segment_bits as nat);
         // `segs <= 24 <= 32 == pow2(5)` so `segment_bits <= 5`:
         lemma_pow2_u64_shift(5);
         assert((1u64 << 5u64) == 32u64) by (bit_vector);
@@ -2081,6 +2913,7 @@ pub fn verify_keccak(
             PACK_BITS <= ii <= instance.len(),
             instance.len() == shape.log_steps,
             point.len() == ii - PACK_BITS,
+            point@ =~= instance@.subrange(PACK_BITS as int, ii as int),
         decreases instance.len() - ii,
     {
         point.push(instance[ii]);
@@ -2092,10 +2925,14 @@ pub fn verify_keccak(
             0 <= si <= segment.len(),
             segment.len() == segment_bits,
             point.len() == shape.log_steps - PACK_BITS + si,
+            point@ =~= instance@.subrange(PACK_BITS as int, instance@.len() as int) + segment@.subrange(0, si as int),
         decreases segment.len() - si,
     {
         point.push(segment[si]);
         si = si + 1;
+    }
+    proof {
+        assert(segment@.subrange(0, segment@.len() as int) =~= segment@);
     }
     // The first claim combines the output lanes as words: bit z of a word weighs x^z.
     let lane_samples = transcript.samples(LANE_BITS);
@@ -2111,10 +2948,20 @@ pub fn verify_keccak(
             0 <= j <= BITS,
             lanes.len() == 32,
             weights.len() == j,
+            forall|k: int| 0 <= k < j ==>
+                weights@[k] == e_mul_spec(lanes@[k / 64], E { c0: pow2((k % 64) as nat) as u64, c1: 0u64 }),
         decreases BITS - j,
     {
+        proof {
+            lemma_pow2_u64_shift((j % 64) as nat);
+        }
         weights.push(lanes[j / 64].mul_k(K(1u64 << ((j % 64) as u64))));
         j = j + 1;
+    }
+    proof {
+        assert(weights@ =~= Seq::new(BITS as nat, |k: int|
+            e_mul_spec(lanes@[k / 64], E { c0: pow2((k % 64) as nat) as u64, c1: 0u64 })
+        ));
     }
     let seg_eq = eq_kernel(segment.as_slice());
     let mut lanes_25: Vec<E> = Vec::new();
@@ -2124,6 +2971,7 @@ pub fn verify_keccak(
             0 <= l25 <= STATE_LANES,
             lanes.len() == 32,
             lanes_25.len() == l25,
+            lanes_25@ =~= lanes@.subrange(0, l25 as int),
         decreases STATE_LANES - l25,
     {
         lanes_25.push(lanes[l25]);
@@ -2142,6 +2990,7 @@ pub fn verify_keccak(
             0 <= il <= PACK_BITS,
             instance.len() == shape.log_steps >= PACK_BITS,
             inst_low.len() == il,
+            inst_low@ =~= instance@.subrange(0, il as int),
         decreases PACK_BITS - il,
     {
         inst_low.push(instance[il]);
@@ -2158,7 +3007,20 @@ pub fn verify_keccak(
         point,
         weights,
     };
-    let mut claim = verify_layer(transcript, shape, segment_bits, 0, &first)?;
+    let ghost st_layers = transcript.spec_state();
+    let res0 = verify_layer(transcript, shape, segment_bits, 0, &first);
+    let mut claim = match res0 {
+        Ok(c) => c,
+        Err(e) => {
+            proof {
+                if old(transcript).checked {
+                    assert(spec_verify_keccak_layer(shape.spec_view(), 0, first.spec_view(), st_layers) is None);
+                    assert(spec_keccak_layers(shape.spec_view(), 0, first.spec_view(), st_layers) is None);
+                }
+            }
+            return Err(e);
+        }
+    };
     let mut step: usize = 1;
     while step < shape.depth
         invariant
@@ -2171,9 +3033,37 @@ pub fn verify_keccak(
             transcript.proof == old(transcript).proof,
             transcript.sponge.ground is None,
             claim.wf(shape, segment_bits),
+            old(transcript).checked ==>
+                spec_keccak_layers(shape.spec_view(), 0, first.spec_view(), st_layers)
+                    == spec_keccak_layers(shape.spec_view(), step as nat, claim.spec_view(), transcript.spec_state()),
+            old(transcript).checked ==>
+                (spec_keccak_layers(shape.spec_view(), 0, first.spec_view(), st_layers) is None ==>
+                    spec_verify_keccak(shape.spec_view(), instance@, output@, old(transcript).spec_state()) is None),
         decreases shape.depth - step,
     {
-        claim = verify_layer(transcript, shape, segment_bits, step, &claim)?;
+        let ghost st_before = transcript.spec_state();
+        proof {
+            if old(transcript).checked {
+                assert(spec_keccak_layers(shape.spec_view(), 0, first.spec_view(), st_layers)
+                    == spec_keccak_layers(shape.spec_view(), step as nat, claim.spec_view(), st_before));
+            }
+        }
+        let res_step = verify_layer(transcript, shape, segment_bits, step, &claim);
+        match res_step {
+            Ok(next_claim) => {
+                claim = next_claim;
+            }
+            Err(e) => {
+                proof {
+                    if old(transcript).checked {
+                        assert(spec_verify_keccak_layer(shape.spec_view(), step as nat, claim.spec_view(), st_before) is None);
+                        assert(spec_keccak_layers(shape.spec_view(), step as nat, claim.spec_view(), st_before) is None);
+                        assert(spec_keccak_layers(shape.spec_view(), 0, first.spec_view(), st_layers) is None);
+                    }
+                }
+                return Err(e);
+            }
+        }
         step = step + 1;
     }
 
@@ -2191,6 +3081,7 @@ pub fn verify_keccak(
             invariant
                 0 <= oi <= instance.len(),
                 out_pt.len() == oi,
+                out_pt@ =~= instance@.subrange(0, oi as int),
             decreases instance.len() - oi,
         {
             out_pt.push(instance[oi]);
@@ -2201,16 +3092,23 @@ pub fn verify_keccak(
             invariant
                 0 <= os <= slot.len(),
                 out_pt.len() == instance.len() + os,
+                out_pt@ =~= instance@ + slot@.subrange(0, os as int),
             decreases slot.len() - os,
         {
             out_pt.push(slot[os]);
             os = os + 1;
+        }
+        proof {
+            assert(slot@.subrange(0, slot@.len() as int) =~= slot@);
         }
         outputs = Some((out_pt, word));
     }
 
     // The inputs: the instances of a pack first, then the slot.
     let pack_eqs: [Option<E>; PACK_BITS] = [None; PACK_BITS];
+    proof {
+        assert(pack_eqs@ =~= Seq::new(4, |_i: int| None::<E>));
+    }
     let (low, value) = sumcheck(transcript, claim.value, 3, pack_eqs.as_slice())?;
     let (slot, in_weights, value) = open(transcript, shape, segment_bits, &claim, 0, segs, value)?;
     let slices = transcript.next_scalars(K_BITS)?;
@@ -2229,6 +3127,7 @@ pub fn verify_keccak(
             0 <= li <= low.len(),
             low.len() == PACK_BITS,
             in_pt.len() == li,
+            in_pt@ =~= low@.subrange(0, li as int),
         decreases low.len() - li,
     {
         in_pt.push(low[li]);
@@ -2241,6 +3140,7 @@ pub fn verify_keccak(
             pb == shape.log_steps - PACK_BITS,
             pb <= claim.point.len(),
             in_pt.len() == PACK_BITS + pi,
+            in_pt@ =~= low@ + claim.point@.subrange(0, pi as int),
         decreases pb - pi,
     {
         in_pt.push(claim.point[pi]);
@@ -2251,10 +3151,15 @@ pub fn verify_keccak(
         invariant
             0 <= si <= slot.len(),
             in_pt.len() == shape.log_steps + si,
+            in_pt@ =~= (low@ + claim.point@.subrange(0, pb as int)) + slot@.subrange(0, si as int),
         decreases slot.len() - si,
     {
         in_pt.push(slot[si]);
         si = si + 1;
+    }
+    proof {
+        assert(slot@.subrange(0, slot@.len() as int) =~= slot@);
+        assert((low@ + claim.point@.subrange(0, pb as int)) + slot@ =~= low@ + claim.point@.subrange(0, pb as int) + slot@);
     }
     Ok(KeccakOpenings {
         outputs,

@@ -17,6 +17,10 @@ use crate::multilinear::{
     lemma_e_sum_scale_right, lemma_poly_eval_eq_power_sum, poly_eval, poly_eval_spec,
     poly_power_sum_spec,
 };
+use crate::protocol_spec::{
+    spec_ring_coefficients, spec_ring_psi, spec_ring_psi_prefix, spec_ring_switch,
+    spec_ring_target, spec_ring_target_loop, spec_ring_weight, spec_ring_weight_term,
+};
 
 verus! {
 
@@ -223,6 +227,114 @@ pub open spec fn ring_weight_spec(r: Seq<E>, r_prime: Seq<E>, coeffs: Seq<E>) ->
     ))
 }
 
+proof fn lemma_ring_psi_prefix_eq_sum(value: E, g: Seq<E>, k: nat)
+    requires
+        k <= g.len(),
+    ensures
+        spec_ring_psi_prefix(value, g, k, e_frob_spec(value, k)) ==
+            e_sum_spec(Seq::new((g.len() - k) as nat, |b: int|
+                e_mul_spec(g[k as int + b], e_frob_spec(value, (k + b) as nat))
+            )),
+    decreases g.len() - k,
+{
+    let n = (g.len() - k) as nat;
+    let terms = Seq::new(n, |b: int| e_mul_spec(g[k as int + b], e_frob_spec(value, (k + b) as nat)));
+    if k < g.len() {
+        lemma_ring_psi_prefix_eq_sum(value, g, k + 1);
+        let tail = Seq::new((n - 1) as nat, |b: int| e_mul_spec(g[(k + 1) as int + b], e_frob_spec(value, (k + 1 + b) as nat)));
+        assert(terms =~= seq![terms[0]] + tail);
+        lemma_e_sum_concat(seq![terms[0]], tail);
+        assert(seq![terms[0]].drop_last() =~= Seq::<E>::empty());
+        assert(e_sum_spec(Seq::<E>::empty()) == e_zero());
+        assert(seq![terms[0]].last() == terms[0]);
+        lemma_e_add_zero(terms[0]);
+        assert(e_sum_spec(seq![terms[0]]) == terms[0]);
+        assert(e_mul_spec(e_frob_spec(value, k), e_frob_spec(value, k)) == e_frob_spec(value, k + 1));
+    }
+}
+
+pub proof fn lemma_ring_psi_eq_spec(value: E, g: Seq<E>)
+    ensures
+        ring_psi_spec(value, g) == spec_ring_psi(value, g),
+{
+    lemma_ring_psi_prefix_eq_sum(value, g, 0);
+    assert(Seq::new(g.len(), |b: int| e_mul_spec(g[0 + b], e_frob_spec(value, (0 + b) as nat))) =~=
+        Seq::new(g.len(), |b: int| e_mul_spec(g[b], e_frob_spec(value, b as nat))));
+}
+
+proof fn lemma_ring_target_loop_eq_sum(images: Seq<E>, f: Seq<E>, step: nat)
+    requires
+        f.len() == 8,
+        step <= 8,
+    ensures
+        spec_ring_target_loop(images, f, (8 - step) as nat, e_frob_spec(E::GEN, 8 * step)) ==
+            e_sum_spec(Seq::new((8 - step) as nat, |d: int| {
+                let j = (step as int) + d;
+                let p = 7 - j;
+                e_mul_spec(f[p], e_frob_spec(poly_eval_spec(images, e_frob_spec(E::GEN, (8 * (j + 1)) as nat)), (8 * p) as nat))
+            })),
+    decreases 8 - step,
+{
+    let rem = (8 - step) as nat;
+    let terms = Seq::new(rem, |d: int| {
+        let j = (step as int) + d;
+        let p = 7 - j;
+        e_mul_spec(f[p], e_frob_spec(poly_eval_spec(images, e_frob_spec(E::GEN, (8 * (j + 1)) as nat)), (8 * p) as nat))
+    });
+    if step < 8 {
+        lemma_ring_target_loop_eq_sum(images, f, step + 1);
+        lemma_e_frob_compose(E::GEN, 8 * step, 8);
+        assert(8 * step + 8 == 8 * (step + 1));
+        let tail = Seq::new((rem - 1) as nat, |d: int| {
+            let j = ((step + 1) as int) + d;
+            let p = 7 - j;
+            e_mul_spec(f[p], e_frob_spec(poly_eval_spec(images, e_frob_spec(E::GEN, (8 * (j + 1)) as nat)), (8 * p) as nat))
+        });
+        assert(terms =~= seq![terms[0]] + tail);
+        lemma_e_sum_concat(seq![terms[0]], tail);
+        assert(seq![terms[0]].drop_last() =~= Seq::<E>::empty());
+        assert(e_sum_spec(Seq::<E>::empty()) == e_zero());
+        assert(seq![terms[0]].last() == terms[0]);
+        lemma_e_add_zero(terms[0]);
+        assert(e_sum_spec(seq![terms[0]]) == terms[0]);
+    }
+}
+
+proof fn lemma_ring_weight_term_eq_eq_eval(r: Seq<E>, r_prime: Seq<E>, k: nat)
+    requires
+        r.len() == r_prime.len(),
+    ensures
+        spec_ring_weight_term(r, r_prime, k) ==
+            eq_eval_spec(Seq::new(r.len(), |n: int| e_frob_spec(r[n], k)), r_prime),
+    decreases r.len(),
+{
+    if r.len() > 0 {
+        let n = (r.len() - 1) as int;
+        lemma_ring_weight_term_eq_eq_eval(r.subrange(0, n), r_prime.subrange(0, n), k);
+        let rf = Seq::new(r.len(), |i: int| e_frob_spec(r[i], k));
+        assert(rf.drop_last() =~= Seq::new(n as nat, |i: int| e_frob_spec(r.subrange(0, n)[i], k)));
+        assert(r_prime.drop_last() =~= r_prime.subrange(0, n));
+    }
+}
+
+pub proof fn lemma_ring_weight_eq_spec(r: Seq<E>, r_prime: Seq<E>, coeffs: Seq<E>)
+    requires
+        r.len() == r_prime.len(),
+    ensures
+        ring_weight_spec(r, r_prime, coeffs) == spec_ring_weight(r, r_prime, coeffs),
+{
+    let a = Seq::new(coeffs.len(), |k: int|
+        e_mul_spec(coeffs[k], eq_eval_spec(Seq::new(r.len(), |n: int| e_frob_spec(r[n], k as nat)), r_prime))
+    );
+    let b = Seq::new(coeffs.len(), |k: int|
+        e_mul_spec(coeffs[k], spec_ring_weight_term(r, r_prime, k as nat))
+    );
+    assert forall|k: int| 0 <= k < coeffs.len() implies a[k] == b[k] by {
+        lemma_ring_weight_term_eq_eq_eval(r, r_prime, k as nat);
+    };
+    assert(a =~= b);
+}
+
 /// Universal Theorem 1: `Phi(v) == sum_{k=0}^{63} ring_coefficients(f, g)[k] * v^(2^k)` for ALL `v, f, g`.
 pub proof fn lemma_phi_eq_expanded(v: E, f: Seq<E>, g: Seq<E>)
     requires
@@ -397,6 +509,7 @@ pub fn ring_target(s: &[E], f: &[E], g: &[E]) -> (out: E)
         g.len() == RING_MAP_WIDTH,
     ensures
         out == poly_eval_spec(Seq::new(s@.len(), |i: int| phi_spec(s@[i], f@, g@)), E::GEN),
+        out == spec_ring_target(s@, f@, g@),
 {
     let mut images: Vec<E> = Vec::new();
     let mut i: usize = 0;
@@ -455,6 +568,20 @@ pub fn ring_target(s: &[E], f: &[E], g: &[E]) -> (out: E)
 
     proof {
         lemma_ring_target_equiv(s@, f@, g@, img_seq, target);
+        let spec_imgs = Seq::new(s@.len(), |i: int| spec_ring_psi(s@[i], g@));
+        assert forall|i: int| 0 <= i < s@.len() implies img_seq[i] == spec_imgs[i] by {
+            lemma_ring_psi_eq_spec(s@[i], g@);
+        };
+        assert(img_seq =~= spec_imgs);
+        lemma_ring_target_loop_eq_sum(spec_imgs, f@, 0);
+        assert(Seq::new(8, |j: int| {
+            let p = 7 - j;
+            e_mul_spec(f@[p], e_frob_spec(poly_eval_spec(img_seq, e_frob_spec(E::GEN, (8 * (j + 1)) as nat)), (8 * p) as nat))
+        }) =~= Seq::new(8, |d: int| {
+            let j = 0int + d;
+            let p = 7 - j;
+            e_mul_spec(f@[p], e_frob_spec(poly_eval_spec(spec_imgs, e_frob_spec(E::GEN, (8 * (j + 1)) as nat)), (8 * p) as nat))
+        }));
     }
     target
 }
@@ -552,6 +679,7 @@ pub fn ring_coefficients(f: &[E], g: &[E]) -> (out: Vec<E>)
         g.len() == RING_MAP_WIDTH,
     ensures
         out@ == ring_coefficients_spec(f@, g@),
+        out@ == spec_ring_coefficients(f@, g@),
 {
     let mut coefficients: Vec<E> = Vec::new();
     let mut powers: Vec<E> = Vec::new();
@@ -625,6 +753,7 @@ pub fn ring_coefficients(f: &[E], g: &[E]) -> (out: Vec<E>)
     }
     proof {
         assert(coefficients@ =~= ring_coefficients_spec(f@, g@));
+        assert(coefficients@ =~= spec_ring_coefficients(f@, g@));
     }
     coefficients
 }
@@ -636,6 +765,7 @@ pub fn ring_weight(r: &[E], r_prime: &[E], coefficients: &[E]) -> (out: E)
         r.len() == r_prime.len(),
     ensures
         out == ring_weight_spec(r@, r_prime@, coefficients@),
+        out == spec_ring_weight(r@, r_prime@, coefficients@),
 {
     let n = r.len();
     let mut frobenius: Vec<E> = Vec::new();
@@ -724,12 +854,14 @@ pub fn ring_weight(r: &[E], r_prime: &[E], coefficients: &[E]) -> (out: E)
         }
         k = k + 1;
     }
+    proof {
+        lemma_ring_weight_eq_spec(r@, r_prime@, coefficients@);
+    }
     total
 }
 
 /// The 64 slice claims `s[i] = z(i, point)` become one dense claim `sum_u W(u) qkeccak(u) = target`.
-/// Returns `(target, coefficients)` so the caller evaluates `ring_weight(&point, r_prime, &coefficients)`
-/// without any opaque closure!
+/// Returns `(target, coefficients)` and refines `spec_ring_switch` with exact `<==>` when `checked`!
 pub fn ring_switch_transcript(
     s: &[E],
     batch_grinding_bits: u32,
@@ -743,11 +875,19 @@ pub fn ring_switch_transcript(
         final(transcript).wf(),
         final(transcript).checked == old(transcript).checked,
         final(transcript).proof == old(transcript).proof,
+        old(transcript).checked ==> (
+            res is Ok <==> spec_ring_switch(s@, batch_grinding_bits as nat, old(transcript).spec_state()) is Some
+        ),
+        (old(transcript).checked && res is Ok) ==> (
+            spec_ring_switch(s@, batch_grinding_bits as nat, old(transcript).spec_state()) ==
+                Some((res.unwrap().0, res.unwrap().1@, final(transcript).spec_state()))
+        ),
         res is Ok ==> (
             final(transcript).sponge.ground is None &&
             res.unwrap().1.len() == K_BITS
         ),
 {
+    proof { reveal(spec_ring_switch); }
     transcript.grind_check(batch_grinding_bits)?;
     let challenges = transcript.samples(2 * RING_MAP_WIDTH);
     let mut f: Vec<E> = Vec::new();
@@ -757,8 +897,8 @@ pub fn ring_switch_transcript(
         invariant
             0 <= i <= RING_MAP_WIDTH,
             challenges.len() == 2 * RING_MAP_WIDTH,
-            f.len() == i,
-            g.len() == i,
+            f@ == challenges@.subrange(0, i as int),
+            g@ == challenges@.subrange(RING_MAP_WIDTH as int, (RING_MAP_WIDTH + i) as int),
         decreases RING_MAP_WIDTH - i,
     {
         f.push(challenges[i]);

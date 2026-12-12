@@ -25,7 +25,7 @@ pub const BUS_BITS: usize = 4;
 pub const MAX_LOG_BYTECODE: usize = 30;
 pub const OP_DEREF: usize = 3;
 pub const OP_KECCAK: usize = 5;
-pub const TAG: [u8; 9] = *b"leanvm-v1";
+pub const TAG: [u8; 9] = [108u8, 101u8, 97u8, 110u8, 118u8, 109u8, 45u8, 118u8, 49u8]; // b"leanvm-v1"
 
 /// How many low coordinates one block of `Bytecode::evaluate` spans (`2^14 = 16384`).
 pub const BLOCK_LOG: usize = 14;
@@ -296,6 +296,10 @@ proof fn lemma_bits_split_block(blk: nat, pos: nat, lo: nat, hi: nat)
 }
 
 impl Bytecode {
+    pub open spec fn raw_words_spec(&self) -> Seq<u64> {
+        self.raw_words@
+    }
+
     pub open spec fn wf(&self) -> bool {
         self.raw_words@.len() == self.len &&
         self.fiat_shamir_iv.0@ == keccak_hash_spec(bytecode_iv_preimage_spec(self.raw_words@)) &&
